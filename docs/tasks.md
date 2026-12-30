@@ -21,7 +21,10 @@
 | **T9** | 审阅整改：冲突未裁决保存保护 | P0 | T6,T8 | 修复 `PATCH /api/runs/:id/confirm` 与 `app.js` 状态保留 | 新增行不清除旧冲突；未裁决日期冲突保存后仍保持 `needs_review` | ✅ |
 | **T10** | 审阅整改：离线反例与斜杠日期修复 | P0 | T4 | 修复 `splitEvidenceSegments`（仅按 `" / "` 拆分）、动作区分、去掉无待办兜底 | 通过 `2026/12/25前`、整理 vs 分析、`大家辛苦了。` 三项反例 | ✅ |
 | **T11** | 审阅整改：精简移除对比评测模块 | P1 | T6,T8 | 删除 `benchmark.js` 与 `/api/compare`、`/api/benchmark` 及评测页签 | 代码与界面聚焦核心业务，旧端点返回 404 | ✅ |
-| **T12** | 自动化回归与真实 Qwen3-8B 实测 | P0 | T9–T11 | `tests/workflow.test.js`、`tests/system.test.js`、`scripts/run-system-test.js`、`docs/test-report.md`、`docs/course-report.md` | 14 项自动化测试 + 真实 Qwen3-8B 6 组核心用例实测全部通过 | ✅ |
+| **T12** | 自动化回归与真实 Qwen3-8B 实测 | P0 | T9–T11 | `tests/workflow.test.js`、`tests/system.test.js`、`scripts/run-system-test.js`、`docs/test-report.md`、`docs/course-report.md` | 五类测试与真实 Qwen3-8B 6 组核心用例实测全部通过 | ✅ |
+| **T13** | Codex 两轮审阅与工作台 HCI 升级（v0.5） | P0 | T8,T12 | `public/uiState.js`、实时运行面板、分诊栏、`<dialog>` 未保存防护、CSV 公式防护、`tests/codex-regression.test.js` | 修复 Codex 两轮共 25 项审阅意见（`R01`–`R16`、`CR01`–`CR09`） | ✅ |
+| **T14** | AI 预拟方案一键拍板与长文本调优（v0.6） | P0 | T5,T13 | `buildAiProposal`、`ownerUnassignedConfirmed`、候选 Chips 点选、跨段二元组归并、本地上下文 `6144` / 超时 `150s` | 无需手填负责人即可 1 次点击拍板；600 字长纪要跨段归并精准无超时 | ✅ |
+| **T15** | 跨周任务看板、成员负载与 Codex 复审（v0.7） | P1 | T6,T14 | `boardAggregator.js`、看板三列/列表双视图、`<dialog id="claimDialog">`、`409` 乐观并发保护、`tests/board.test.js` | 修复 Codex 两轮共 28 项审阅意见，全量自动化回归 **27/27** 全部通过 | ✅ |
 
 ---
 

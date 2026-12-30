@@ -9,13 +9,16 @@
 ```mermaid
 flowchart TB
     subgraph Client["前端浏览器层 (public/)"]
-        UI_WB["核验工作台<br/>(引擎切换 / 原文高亮 / 冲突裁决 / 导出保护)"]
+        UI_WB["核验工作台<br/>(引擎切换 / 原文高亮 / AI一键拍板 / 导出保护)"]
+        UI_BD["跨周任务看板<br/>(成员互斥负载 / 三列与列表 / 认领弹窗 / 溯源原句)"]
         UI_AR["提示词与架构视图"]
+        UI_ST["纯状态协调模块 (uiState.js)"]
     end
 
     subgraph Server["后端服务层 (Node.js 20+ 原生 HTTP)"]
         API["HTTP 路由与静态托管<br/>(src/server.js)"]
-        EXP["清单导出模块<br/>(src/workflow/exporter.js)"]
+        BOARD["跨周看板聚合模块<br/>(src/workflow/boardAggregator.js)"]
+        EXP["清单安全导出模块<br/>(src/workflow/exporter.js)"]
     end
 
     subgraph Orchestration["AI 工作流编排层 (src/workflow/)"]
@@ -37,12 +40,17 @@ flowchart TB
     end
 
     UI_WB <-->|"REST JSON / 导出 API"| API
+    UI_BD <-->|"GET /api/board & PATCH /progress"| API
     UI_AR <-->|"GET /api/prompts"| API
+    UI_WB --> UI_ST
+    UI_BD --> UI_ST
 
     API --> ORCH
+    API --> BOARD
     API --> EXP
     API --> STORE
     API --> LMGR
+    BOARD --> EXP
 
     ORCH --> PROMPT
     ORCH --> VAL
@@ -74,8 +82,8 @@ flowchart TD
     N4 -->|"再次校验"| N3
     N3 -->|"修正达上限仍失败"| FB
 
-    N5 -->|"无缺口无冲突"| DONE["状态：completed"]
-    N5 -->|"存在缺负责人或冲突"| REVIEW["状态：needs_review<br/>等待人工逐项裁决"]
+    N5 -->|"无缺口无冲突"| DONE["状态：completed（自动入跨周看板）"]
+    N5 -->|"存在缺负责人或冲突"| REVIEW["状态：needs_review<br/>生成 aiProposal 建议供人工一键拍板"]
 
     DONE --> N6["Node 6 · 持久化与指标统计<br/>写入 data/runs.json"]
     NT --> N6

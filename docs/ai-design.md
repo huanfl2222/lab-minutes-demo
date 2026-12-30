@@ -8,7 +8,7 @@
 | **Node 2** | AI 节点 | 按节点一权威清单逐项补充 `owner`、`dueDate`、`priority`、`conflictNote` | `rawText` + Node 1 清单 | 结构化任务 JSON | 共享全局 1 次超时重试；超限保留节点一框架回退 |
 | **Node 3** | 程序节点 | **五重硬校验**：契约、上下游对齐、原文子串、归属与日期依据、隐性冲突 | Node 2 输出 + `rawText` + Node 1 清单 | `{valid, errors[], metrics}` | 校验失败时生成精准错误清单驱动 Node 4 |
 | **Node 4** | AI 修正 | 仅在 Node 3 拦截后触发，携带节点一权威清单与错误详情定点修复 | `rawText` + Node 1 清单 + 错例 + `errors[]` | 修正后的 JSON | **硬上限 1 次**，再失败停止调用并保留节点一清单转人工 |
-| **Node 5** | 分支路由 | 统一冲突任务优先级为 `P0`，生成 `conflictTypes` 并决策最终状态 | 复检结果 | `completed` / `no_tasks` / `needs_review` / `manual_fallback` | 缺负责人留 `null`；冲突留双方原话待人工逐项裁决 |
+| **Node 5** | 分支路由 | 统一冲突任务优先级为 `P0`，计算 `conflictTypes` 并由确定性引擎生成 `aiProposal` 拍板建议（严格与事实层隔离） | 复检结果 | `completed` / `no_tasks` / `needs_review` / `manual_fallback` | 缺负责人留 `null` 并建议暂不指派；冲突留双方原话并推荐最新变更，供人工一键拍板 |
 | **Node 6** | 持久化统计 | 写入 `data/runs.json` 并计算证据匹配率、格式合格率、耗时、调用次数 | 最终任务 + `trace` | `RunRecord` | 无待办时 `evidenceMatchRate: null` |
 
 ---
