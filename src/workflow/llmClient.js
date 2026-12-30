@@ -167,7 +167,7 @@ export class LlmClient {
       const payload = {
         model,
         temperature: 0.1,
-        max_tokens: 1536,
+        max_tokens: isLocal ? 2048 : 1536,
         messages: [
           { role: 'system', content: prompt.system },
           { role: 'user', content: prompt.user }

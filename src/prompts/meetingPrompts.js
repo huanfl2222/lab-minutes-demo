@@ -30,22 +30,13 @@ export function buildOwnerExtractionPrompt(rawText, extractedTasks) {
       '3. 字段名必须严格使用 id、title、owner、dueDate、priority、evidence、conflictNote，禁止将 owner 改名为 assignee。',
       '4. priority 仅可取 "P0"（紧急/本周内或存在冲突）、"P1"（有明确截止日期）、"P2"（无明确截止日期）。凡存在冲突的任务必须为 "P0"。',
       '5. 若同一任务的 evidence 中出现互相冲突的负责人或截止日期，严禁自行选择其中一方，必须把冲突双方原话写入 conflictNote，并将冲突字段置为 null 等待人工裁决。',
-      '6. 【AI 拍板建议（aiProposal）】为减少人工手动填写负担，对存在冲突或缺失负责人的任务，请额外输出 aiProposal 对象供人工一键拍板（绝不可因此擅自改写上面严格的事实字段 owner/dueDate！）：',
-      '   - 若存在后文变更冲突（含“改为/改由/提前到/推迟到/补充说”等），在 aiProposal 中推荐最新决定（recommendedOwner / recommendedDueDate，confidence 设为 "high"）并写清简短理由（reason）；',
-      '   - 若该任务原句未明确负责人且无明确上下文归属，严禁瞎猜邻近任务负责人，应将 aiProposal.recommendedOwner 置为 null、ownerUnassigned 设为 true，建议先拍板为“待认领”；',
-      '   - 若任务信息完整无冲突，aiProposal 设为 null。',
-      '7. 严格只输出合法 JSON。',
+      '6. 严格只输出单个合法 JSON 对象，顶层只能有一个 "tasks" 键，将所有任务对象放入同一个 tasks 数组中（严禁重复输出多个 "tasks" 键，也不要输出多余嵌套字段）。',
       '输出格式：',
-      '{"tasks":[{"id":"task-1","title":"...","owner":null,"dueDate":"周五前","priority":"P0","evidence":"周五前交原型。","conflictNote":null,"aiProposal":{"recommendedOwner":null,"recommendedDueDate":"周五前","ownerUnassigned":true,"noDueDate":false,"confidence":"high","reason":"原句未指定负责人，建议先拍板为暂不指派（待认领）"}}]}'
+      '{"tasks":[{"id":"task-1","title":"...","owner":null,"dueDate":"周五前","priority":"P0","evidence":"周五前交原型。","conflictNote":null}]}'
     ].join('\n'),
     user: [
-      '会议原文：',
-      rawText,
-      '',
-      '上游节点一确定的任务 ID 与对应证据（必须逐项保留，不可漏项或串用证据）：',
-      JSON.stringify({ tasks: extractedTasks }, null, 2),
-      '',
-      '请逐项提取 owner、dueDate、priority 与 conflictNote：'
+      '请严格依据以下上游节点一确定的任务清单与各自对应的原文证据，逐项提取 owner、dueDate、priority 与 conflictNote（保持 id 与 evidence 完整不变）：',
+      JSON.stringify({ tasks: extractedTasks })
     ].join('\n')
   };
 }
@@ -60,15 +51,12 @@ export function buildRepairPrompt(rawText, extractedTasks, previousRawOutput, va
       '2. 负责人字段名必须为 owner（禁止使用 assignee）。',
       '3. 如果某任务自身 evidence 中没有出现负责人或截止日期，对应字段必须修正为 null，绝不可借用其他任务的字段。',
       '4. owner 和 dueDate 只能是单个字符串或 null，严禁输出数组！若原文证据出现互相冲突的负责人或截止时间，严禁自行挑选一方，必须把冲突双方原话写入 conflictNote（含双方人名/时间），将冲突的 owner/dueDate 置为 null，且 priority 设为 P0。',
-      '5. 严格只输出合法 JSON，格式如下：',
+      '5. 严格只输出单个合法 JSON 对象，顶层只能有一个 "tasks" 键，将所有任务放入同一个 tasks 数组中，格式如下：',
       '{"tasks":[{"id":"task-1","title":"...","owner":null,"dueDate":null,"priority":"P0","evidence":"...","conflictNote":"..."}]}'
     ].join('\n'),
     user: [
-      '会议原文：',
-      rawText,
-      '',
       '节点一权威任务清单（ID 与证据不可变更）：',
-      JSON.stringify({ tasks: extractedTasks }, null, 2),
+      JSON.stringify({ tasks: extractedTasks }),
       '',
       '上一次未通过校验的输出：',
       previousRawOutput,

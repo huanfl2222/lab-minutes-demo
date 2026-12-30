@@ -533,3 +533,58 @@ test('v0.6.0 AI 决策建议与零打字一键拍板闭环（冲突推荐 + 暂�
     assert.ok(revoked.tasks[0].aiProposal);
   });
 });
+
+test('v0.6.1 长文本复杂例会回归：跨段变更精准归并、由X在日期前人名识别与超时回退建议保真', async () => {
+  const { consolidateAmendmentTasks, detectEvidenceConflicts, buildAiProposal } = await import(
+    '../src/workflow/textRules.js'
+  );
+
+  // 1) 精确复现真实运行中的跨段归并 bug：「相关工作文献综述表格提前到本周四晚上前」必须归并回 task-4，绝不可误挂到相邻的 task-6（402机房）
+  const rawNode1 = [
+    { id: 'task-1', title: '完成多轮对话样本的清洗与去重', evidence: '小李负责在本周四下午前完成多轮对话样本的清洗与去重' },
+    { id: 'task-2', title: '分析实验数据并输出错误类型统计图', evidence: '小周负责下周一前分析这批实验数据并输出错误类型统计图' },
+    { id: 'task-3', title: '提交Vulkan量化推理的性能压测报告', evidence: '原定由小王在2026/12/30前提交Vulkan量化推理的性能压测报告' },
+    { id: 'task-4', title: '整理相关工作（Related Work）章节的文献综述表格', evidence: '小赵负责本周五前整理完相关工作（Related Work）章节的文献综述表格' },
+    { id: 'task-5', title: '更新实验室主页上的最新论文列表和代码仓库链接', evidence: '周五前需要更新实验室主页上的最新论文列表和代码仓库链接' },
+    { id: 'task-6', title: '完成402机房两台主机的电源巡检和备份盘检查', evidence: '下周二前要完成402机房两台主机的电源巡检和备份盘检查' },
+    { id: 'task-7', title: '性能压测报告改派', evidence: '本地推理加速模块的性能压测报告改由陈博士负责，截止时间顺延到2027/01/03前' },
+    { id: 'task-8', title: '文献综述表格提前', evidence: '相关工作文献综述表格的截止时间提前到本周四晚上前' }
+  ];
+  const { tasks: merged, mergedCount } = consolidateAmendmentTasks(rawNode1);
+  assert.equal(mergedCount, 2);
+  assert.equal(merged.length, 6);
+  // task-3 应归并陈博士+2027/01/03，且同时检出 owner 与 dueDate 双重冲突（修复“由小王在2026/12/30前”漏检小王）
+  assert.ok(merged[2].evidence.includes('陈博士'));
+  const det3 = detectEvidenceConflicts(merged[2].evidence);
+  assert.deepEqual(det3.owners, ['小王', '陈博士']);
+  assert.deepEqual(det3.deadlines, ['2026/12/30前', '2027/01/03前']);
+  assert.deepEqual(det3.conflictTypes, ['owner', 'dueDate']);
+  // task-4 应归并文献综述提前到本周四晚上前，而 task-6（402机房）保持纯净无污染
+  assert.ok(merged[3].evidence.includes('本周四晚上前'));
+  assert.equal(merged[5].evidence, '下周二前要完成402机房两台主机的电源巡检和备份盘检查');
+
+  // 2) 异常回退场景：原文明确写有“小李负责在本周四下午前...”，buildAiProposal 必须推荐小李+本周四下午前而非误报暂不指派
+  const fallbackTask = {
+    id: 'task-1',
+    title: '完成多轮对话样本的清洗与去重',
+    owner: null,
+    dueDate: null,
+    status: 'needs_owner',
+    conflictTypes: [],
+    evidence: '小李负责在本周四下午前完成多轮对话样本的清洗与去重',
+    noDueDateConfirmed: false,
+    ownerUnassignedConfirmed: false
+  };
+  const prop = buildAiProposal({
+    task: fallbackTask,
+    rawText: '小李负责在本周四下午前完成多轮对话样本的清洗与去重。'
+  });
+  assert.equal(prop.recommendedOwner, '小李');
+  assert.equal(prop.recommendedDueDate, '本周四下午前');
+  assert.equal(prop.ownerUnassigned, false);
+
+  const applied = applyAiProposalToTask({ ...fallbackTask, aiProposal: prop });
+  assert.equal(applied.owner, '小李');
+  assert.equal(applied.dueDate, '本周四下午前');
+  assert.equal(applied.ownerUnassignedConfirmed, false);
+});

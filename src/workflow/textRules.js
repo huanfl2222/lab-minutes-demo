@@ -31,7 +31,7 @@ export const ACTION_KEYWORDS = [
 ];
 
 export const CONFLICT_SIGNAL_WORDS = [
-  '改由', '改为', '提前到', '推迟到', '另说', '又说', '但是', '不过', '改成', '调整为', '冲突', '补充说'
+  '改由', '改为', '提前到', '推迟到', '顺延到', '延后到', '另说', '又说', '但是', '不过', '改成', '调整为', '冲突', '补充说'
 ];
 
 export function splitSentences(rawText) {
@@ -101,9 +101,9 @@ export function extractOwners(sentence) {
     }
   };
 
-  // 模式 1：由/改由/交给/指派给/安排给 + 人名
+  // 模式 1：由/改由/交给/指派给/安排给 + 人名（支持后接“在/于+日期”如“原定由小王在2026/12/30前提交”）
   const byPattern =
-    /(?:改由|由|交给|指派给|安排给)(小[\u4e00-\u9fa5]|老[\u4e00-\u9fa5]|[\u4e00-\u9fa5]{1,2}(?:同学|老师|博士|硕士|教授)|[\u4e00-\u9fa5]{2,3}?)(?=负责|来负责|牵头|跟进|完成|整理|提交|撰写|核对|修改|编写|制作|准备|对接|分析|清洗|[，,。！？；\s]|$)/g;
+    /(?:改由|由|交给|指派给|安排给)(小[\u4e00-\u9fa5]|老[\u4e00-\u9fa5]|[\u4e00-\u9fa5]{1,2}(?:同学|老师|博士|硕士|教授)|[\u4e00-\u9fa5]{2,3}?)(?=负责|来负责|牵头|跟进|完成|整理|提交|撰写|核对|修改|编写|制作|准备|对接|分析|清洗|在|于|[，,。！？；\s]|$)/g;
   for (const m of text.matchAll(byPattern)) {
     addOwner(m[1]);
   }
@@ -174,10 +174,11 @@ export function inferPriority({ dueDate, conflictNote, evidence }) {
 export function extractCoreNouns(text) {
   const cleaned = String(text || '').replace(/[，。！？；：:\s]/g, '');
   const keywords = [
-    '开题报告', '实验报告', '测试报告', '调研报告', '综述报告', '项目报告', '中期报告',
-    '访谈记录', '会议纪要', '系统原型', '原型设计', '原型', '需求文档', '接口文档',
-    '接口测试', '论文初稿', '论文修改', '论文', '实验数据', '数据集', '实验方案',
-    '代码审查', '前端页面', '后端接口', '数据库', '演示文稿', 'PPT', '答辩材料', '经费预算', '报告'
+    '开题报告', '实验报告', '测试报告', '压测报告', '调研报告', '综述报告', '项目报告', '中期报告',
+    '总结报告', '文献综述表格', '文献综述', '访谈记录', '会议纪要', '系统原型', '原型设计', '原型',
+    '需求文档', '接口文档', '部署手册', '接口测试', '压测脚本', '测试脚本', '迁移脚本',
+    '论文初稿', '论文修改', '论文', '实验数据', '数据集', '实验方案', '演示视频', '演示PPT',
+    '代码审查', '前端页面', '后端接口', '数据库', '演示文稿', 'PPT', '答辩材料', '经费预算', '报销明细', '报告'
   ];
   // 优先匹配更具体的长词，避免“开题报告”同时命中“报告”
   const matched = [];
@@ -192,19 +193,19 @@ export function extractCoreNouns(text) {
 export function cleanTaskTitle(sentence, owners, deadlines) {
   let title = String(sentence || '').replace(/[。！？；]+$/g, '').trim();
   title = title.replace(
-    /^(?:后来|另外|然后|最后|此外|还有|同时)?(?:[\u4e00-\u9fa5]{1,3}(?:老师|同学|教授)?)?(?:补充说|强调|提出|要求|表示|说)[，,:：\s]*/g,
+    /^(?:后来|另外|然后|最后|此外|还有|同时)?(?:[\u4e00-\u9fa5]{1,3}(?:老师|同学|教授|博士)?)?(?:补充说|强调|提出|要求|表示|说)[，,:：\s]*/g,
     ''
   );
 
   for (const owner of owners) {
-    title = title.replace(new RegExp(`(?:改由|由|交给|指派给|安排给)?${owner}(?:来?负责|牵头|跟进)?(?:在)?`, 'g'), '');
+    title = title.replace(new RegExp(`(?:改由|由|交给|指派给|安排给)?${owner}(?:来?负责|牵头|跟进)?(?:在|于)?`, 'g'), '');
   }
   for (const dl of deadlines) {
     const escapedDl = dl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    title = title.replace(new RegExp(`(?:截止时间(?:提前到|推迟到|改为)?|在)?${escapedDl}`, 'g'), '');
+    title = title.replace(new RegExp(`(?:截止时间(?:提前到|推迟到|顺延到|延后到|改为)?|在|于)?${escapedDl}`, 'g'), '');
   }
   title = title
-    .replace(/(?:截止时间(?:提前到|推迟到|改为)?|时间(?:提前到|推迟到|改为)?)/g, '')
+    .replace(/(?:截止时间(?:提前到|推迟到|顺延到|延后到|改为)?|时间(?:提前到|推迟到|顺延到|延后到|改为)?)/g, '')
     .replace(/^[，,、：:\s的]+|[，,、：:\s]+$/g, '')
     .replace(/[，,]{2,}/g, '，')
     .trim();
@@ -212,9 +213,37 @@ export function cleanTaskTitle(sentence, owners, deadlines) {
   return title || String(sentence || '').replace(/[。！？；]+$/g, '').trim();
 }
 
+function extractBigrams(text) {
+  const cleaned = String(text || '')
+    .replace(/(?:截止时间|截止日期|原定|改由|改为|提前到|推迟到|顺延到|延后到|调整为|补充说|提醒|负责|完成|提交|整理|本周|下周|周一|周二|周三|周四|周五|周六|周日|上午|下午|晚上|明天|今天|后天)/g, '')
+    .replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
+  const set = new Set();
+  for (let i = 0; i < cleaned.length - 1; i += 1) {
+    set.add(cleaned.slice(i, i + 2));
+  }
+  return set;
+}
+
+function scoreTaskMatch(amendText, amendNouns, amendOwners, prevTask) {
+  let score = 0;
+  for (const n of amendNouns) {
+    if (prevTask._nouns.includes(n)) score += 10;
+  }
+  const amendBigrams = extractBigrams(amendText);
+  let overlap = 0;
+  for (const bg of amendBigrams) {
+    if (prevTask._bigrams.has(bg)) overlap += 1;
+  }
+  score += overlap * 2;
+  for (const o of amendOwners) {
+    if (prevTask._owners.includes(o)) score += 3;
+  }
+  return score;
+}
+
 /**
- * 程序级变更句归并：当 AI 节点一把同一任务的后文修改/冲突句（含“改为/改由/提前到/补充说”等）
- * 误拆为第二条独立任务时，按共享核心对象将其证据合并回原任务，防止漏检跨句冲突；
+ * 程序级变更句归并：当 AI 节点一把同一任务的后文修改/冲突句（含“改为/改由/提前到/顺延到/补充说”等）
+ * 误拆为第二条独立任务时，按核心名词 + 汉字二元组相似度精准归并回对应原任务，防止跨段误挂到相邻任务；
  * 对不含变更词且动作不同的任务（如“整理实验数据”与“分析实验数据”）绝不合并。
  */
 export function consolidateAmendmentTasks(tasks) {
@@ -227,14 +256,27 @@ export function consolidateAmendmentTasks(tasks) {
 
   for (const task of tasks) {
     const ev = String(task.evidence || '').trim();
+    const combined = `${task.title || ''} ${ev}`;
     const hasAmendmentSignal = CONFLICT_SIGNAL_WORDS.some((w) => ev.includes(w));
-    const nouns = extractCoreNouns(`${task.title || ''} ${ev}`);
+    const nouns = extractCoreNouns(combined);
+    const owners = extractOwners(ev);
+    const bigrams = extractBigrams(combined);
 
     let target = null;
     if (hasAmendmentSignal && consolidated.length > 0) {
-      if (nouns.length > 0) {
-        target = consolidated.find((prev) => prev._nouns.some((n) => nouns.includes(n)));
-      } else {
+      let bestTarget = null;
+      let bestScore = 0;
+      for (const prev of consolidated) {
+        const sc = scoreTaskMatch(combined, nouns, owners, prev);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestTarget = prev;
+        }
+      }
+      if (bestTarget && bestScore >= 4) {
+        target = bestTarget;
+      } else if (nouns.length === 0 && bigrams.size <= 3) {
+        // 仅当为纯代词极短变更句（如“时间改为周一”）时才回退归并到上一条任务
         target = consolidated[consolidated.length - 1];
       }
     }
@@ -248,13 +290,21 @@ export function consolidateAmendmentTasks(tasks) {
       for (const n of nouns) {
         if (!target._nouns.includes(n)) target._nouns.push(n);
       }
+      for (const o of owners) {
+        if (!target._owners.includes(o)) target._owners.push(o);
+      }
+      for (const bg of bigrams) {
+        target._bigrams.add(bg);
+      }
       mergedCount += 1;
     } else {
       consolidated.push({
         id: task.id,
         title: task.title,
         evidence: ev,
-        _nouns: [...nouns]
+        _nouns: [...nouns],
+        _owners: [...owners],
+        _bigrams: bigrams
       });
     }
   }
@@ -351,22 +401,30 @@ export function buildAiProposal({ task, rawText, llmProposal = null }) {
       );
     }
   } else if (needsOwner) {
-    // 若大模型结合全文上下文明确给出了高/中置信度候选人（且为本场参会人），仅作为候选建议供拍板，不写入事实层
-    const llmValidParticipant =
-      rawRecOwner &&
-      participants.includes(rawRecOwner) &&
-      llmProposal?.ownerUnassigned === false;
-
-    if (llmValidParticipant) {
-      recommendedOwner = rawRecOwner;
+    // 若因节点2异常回退导致 owner 为空，但原文证据里本就有唯一明确负责人，优先推荐该明确人选而非“暂不指派”
+    if (conflictOwners.length === 1) {
+      recommendedOwner = conflictOwners[0];
       ownerUnassigned = false;
-      ownerCandidates = [...new Set([rawRecOwner, ...participants])];
-      reasonParts.push(`原句未直写负责人，AI 结合上下文建议由「${rawRecOwner}」负责，也可直接拍板为暂不指派`);
+      ownerCandidates = [...new Set([conflictOwners[0], ...participants])];
+      reasonParts.push(`原文证据已明确负责人为「${conflictOwners[0]}」（因异常回退未自动落库，可直接一键拍板采纳）`);
     } else {
-      recommendedOwner = null;
-      ownerUnassigned = true;
-      ownerCandidates = [...participants];
-      reasonParts.push('原句未指定负责人，建议先拍板为「暂不指派（待认领）」完成归档，也可一键点选参会人指派');
+      // 若大模型结合全文上下文明确给出了候选人（且为本场参会人），仅作为候选建议供拍板，不写入事实层
+      const llmValidParticipant =
+        rawRecOwner &&
+        participants.includes(rawRecOwner) &&
+        llmProposal?.ownerUnassigned === false;
+
+      if (llmValidParticipant) {
+        recommendedOwner = rawRecOwner;
+        ownerUnassigned = false;
+        ownerCandidates = [...new Set([rawRecOwner, ...participants])];
+        reasonParts.push(`原句未直写负责人，AI 结合上下文建议由「${rawRecOwner}」负责，也可直接拍板为暂不指派`);
+      } else {
+        recommendedOwner = null;
+        ownerUnassigned = true;
+        ownerCandidates = [...participants];
+        reasonParts.push('原句未指定负责人，建议先拍板为「暂不指派（待认领）」完成归档，也可一键点选参会人指派');
+      }
     }
   }
 
@@ -386,6 +444,11 @@ export function buildAiProposal({ task, rawText, llmProposal = null }) {
           : `原文出现多个截止时间，建议采纳较后出现的「${recommendedDueDate}」`
       );
     }
+  } else if (!task.dueDate && !task.noDueDateConfirmed && conflictDeadlines.length === 1) {
+    // 异常回退场景下原文已有唯一明确截止日期，一并放入推荐供一键拍板补全
+    recommendedDueDate = conflictDeadlines[0];
+    dueDateCandidates = [conflictDeadlines[0]];
+    reasonParts.push(`原文证据包含明确截止日「${conflictDeadlines[0]}」`);
   }
 
   const confidence =

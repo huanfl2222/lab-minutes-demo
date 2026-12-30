@@ -152,6 +152,9 @@ export function applyAiProposalToTask(rawTask) {
       next.noDueDateConfirmed = true;
     }
     next.conflictTypes = next.conflictTypes.filter((c) => c !== 'dueDate');
+  } else if (!next.dueDate && !next.noDueDateConfirmed && proposal.recommendedDueDate) {
+    next.dueDate = String(proposal.recommendedDueDate).trim();
+    next.noDueDateConfirmed = false;
   }
 
   if (!isTaskPending(next)) {
@@ -185,7 +188,7 @@ export function resolveEffectiveEngineInfo(selectedEngine, healthSnapshot = null
   const localDevice = healthSnapshot?.localLlm?.device || '本机算力';
   const cloudConfigured = Boolean(healthSnapshot?.cloudConfigured);
   const maxRetries = typeof healthSnapshot?.maxTimeoutRetries === 'number' ? healthSnapshot.maxTimeoutRetries : 1;
-  const localTimeoutSec = Math.round((healthSnapshot?.localTimeoutMs || 90000) / 1000);
+  const localTimeoutSec = Math.round((healthSnapshot?.localTimeoutMs || 150000) / 1000);
   const cloudTimeoutSec = Math.round((healthSnapshot?.cloudTimeoutMs || 15000) / 1000);
   const retryDesc = maxRetries > 0 ? `全流程最多重试 ${maxRetries} 次` : '已配置为不自动重试（超时即转人工）';
 

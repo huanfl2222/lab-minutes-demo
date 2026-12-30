@@ -69,9 +69,9 @@ export function getConfig(env = process.env) {
     localLlmModelName,
     localLlmBinary,
     localLlmGpuLayers: parseBoundedInt(env.LOCAL_LLM_GPU_LAYERS, 99, 0, 999),
-    localLlmCtxSize: parseBoundedInt(env.LOCAL_LLM_CTX_SIZE, 4096, 512, 32768),
+    localLlmCtxSize: parseBoundedInt(env.LOCAL_LLM_CTX_SIZE, 6144, 512, 32768),
     localLlmThreads: parseBoundedInt(env.LOCAL_LLM_THREADS, 8, 1, 64),
-    localLlmTimeoutMs: parseBoundedInt(env.LOCAL_LLM_TIMEOUT_MS, 90000, 1000, 300000),
+    localLlmTimeoutMs: parseBoundedInt(env.LOCAL_LLM_TIMEOUT_MS, 150000, 1000, 300000),
     localLlmEnableThinking: env.LOCAL_LLM_ENABLE_THINKING === 'true',
 
     // 严格遵守课程要求硬上限：修正上限与全局超时重试上限均限定为 0..1
