@@ -1,0 +1,268 @@
+/**
+ * 共享中文会议纪要规则提取工具（供程序校验器与离线演示引擎复用，确保规则单一来源）
+ */
+
+export const EVIDENCE_SEPARATOR = ' / ';
+
+export const NON_OWNER_WORDS = new Set([
+  '大家', '我们', '你们', '他们', '课题组', '小组', '团队', '项目组', '老师们', '同学们',
+  '目前', '暂时', '暂未', '待定', '需要', '必须', '应该', '记得', '务必', '计划', '要求',
+  '后来', '另外', '同时', '并且', '以及', '关于', '针对', '会议', '讨论', '决定', '预计',
+  '尽量', '尽快', '其中', '原则上', '周一', '周二', '周三', '周四', '周五', '周六', '周日',
+  '周末', '本周', '下周', '这周', '月底', '明天', '今天', '后天', '原定', '改为', '改由',
+  '提前', '推迟', '截止', '时间', '日期', '提交', '完成', '负责', '整理', '系统', '原型',
+  '接口', '报告', '论文', '实验', '数据', '文档', '任务', '分工', '安排', '计划表', '补充',
+  '但是', '不过', '然后', '最后', '此外', '如果', '因为', '所以', '本次', '这次', '下次',
+  '辛苦', '辛苦了', '下午好', '上午好', '大家好', '谢谢'
+]);
+
+export const DEADLINE_REGEX =
+  /(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日号]?前?|\d{1,2}月\d{1,2}[日号]?(?:上午|下午|晚上)?前?|(?:本|下|这)?周[一二三四五六日天末](?:上午|下午|晚上)?前?|(?:今天|明天|后天|月底|周末)(?:上午|下午|晚上)?前?)/g;
+
+export const ACTION_VERBS = [
+  '提交', '交付', '交', '整理', '分析', '清洗', '撰写', '编写', '设计', '修改',
+  '核对', '准备', '对接', '测试', '联调', '部署', '更新', '汇总', '落实', '制作',
+  '评审', '审查', '复核', '完成', '跟进', '牵头', '负责'
+];
+
+export const ACTION_KEYWORDS = [
+  ...ACTION_VERBS,
+  '改由', '改为', '提前到', '推迟到', '截止', '截止时间'
+];
+
+export const CONFLICT_SIGNAL_WORDS = [
+  '改由', '改为', '提前到', '推迟到', '另说', '又说', '但是', '不过', '改成', '调整为', '冲突', '补充说'
+];
+
+export function splitSentences(rawText) {
+  const matches = String(rawText || '').match(/[^。！？；\n]+[。！？；]?/g) || [];
+  return matches.map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * 仅按带空格的多段证据分隔符 " / " 拆分，避免错误拆断日期如 "2026/12/25"
+ */
+export function splitEvidenceSegments(evidence) {
+  if (typeof evidence !== 'string' || !evidence.trim()) return [];
+  return evidence
+    .split(/\s+\/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function extractDeadlines(sentence) {
+  const found = [];
+  for (const match of String(sentence || '').matchAll(DEADLINE_REGEX)) {
+    const val = match[1].trim();
+    if (val && !found.includes(val)) found.push(val);
+  }
+  return found;
+}
+
+export function normalizeDeadlineToken(dl) {
+  return String(dl || '')
+    .trim()
+    .replace(/^(?:在|到|于)/, '')
+    .replace(/(?:前|之前|以前|以内)$/, '');
+}
+
+export function deadlineMatchesEvidence(dueDate, evidence) {
+  const trimmed = String(dueDate || '').trim();
+  if (!trimmed) return true;
+  const ev = String(evidence || '');
+  if (ev.includes(trimmed)) return true;
+
+  const normDue = normalizeDeadlineToken(trimmed);
+  if (normDue && ev.includes(normDue)) return true;
+
+  const evDeadlines = extractDeadlines(ev);
+  return evDeadlines.some((d) => {
+    const normEv = normalizeDeadlineToken(d);
+    return normEv && normDue && (normEv.includes(normDue) || normDue.includes(normEv));
+  });
+}
+
+export function isValidOwnerCandidate(name) {
+  if (!name) return false;
+  const trimmed = name.trim();
+  if (trimmed.length < 2 || trimmed.length > 4) return false;
+  if (NON_OWNER_WORDS.has(trimmed)) return false;
+  if (/^(本|下|这)?周[一二三四五六日天末]/.test(trimmed)) return false;
+  if (/\d/.test(trimmed)) return false;
+  return true;
+}
+
+export function extractOwners(sentence) {
+  const owners = [];
+  const text = String(sentence || '');
+  const addOwner = (candidate) => {
+    if (isValidOwnerCandidate(candidate) && !owners.includes(candidate)) {
+      owners.push(candidate);
+    }
+  };
+
+  // 模式 1：由/改由/交给/指派给/安排给 + 人名
+  const byPattern =
+    /(?:改由|由|交给|指派给|安排给)(小[\u4e00-\u9fa5]|老[\u4e00-\u9fa5]|[\u4e00-\u9fa5]{1,2}(?:同学|老师|博士|硕士|教授)|[\u4e00-\u9fa5]{2,3}?)(?=负责|来负责|牵头|跟进|完成|整理|提交|撰写|核对|修改|编写|制作|准备|对接|分析|清洗|[，,。！？；\s]|$)/g;
+  for (const m of text.matchAll(byPattern)) {
+    addOwner(m[1]);
+  }
+
+  // 模式 2：人名 + 负责/牵头/跟进（剔除前置介词避免匹配“由小张”）
+  const rolePattern =
+    /(?:^|[，,：:\s、])(?:改由|由|交给|指派给|安排给)?(小[\u4e00-\u9fa5]|老[\u4e00-\u9fa5]|[\u4e00-\u9fa5]{1,2}(?:同学|老师|博士|硕士|教授)|[\u4e00-\u9fa5]{2,3}?)(?=来?负责|牵头|跟进)/g;
+  for (const m of text.matchAll(rolePattern)) {
+    const cleaned = m[1].replace(/^(?:改由|由|交给|指派给|安排给)/, '');
+    addOwner(cleaned);
+  }
+
+  // 模式 3：人名 + (可选“在”+完整日期/周次) + 明确动作
+  const directPattern =
+    /(?:^|[，,：:\s])(小[\u4e00-\u9fa5]|老[\u4e00-\u9fa5]|[\u4e00-\u9fa5]{1,2}(?:同学|老师|博士|硕士|教授))(?=(?:在?(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日号]?|\d{1,2}月\d{1,2}[日号]?|(?:本|下|这)?周[一二三四五六日天末]|今天|明天|后天|月底|周末)(?:上午|下午|晚上)?前?)?(?:提交|完成|整理|撰写|编写|修改|核对|准备|对接|分析|清洗|交))/g;
+  for (const m of text.matchAll(directPattern)) {
+    addOwner(m[1]);
+  }
+
+  return owners;
+}
+
+export function extractDistinctActions(sentence) {
+  const specificVerbs = [
+    '整理', '分析', '清洗', '撰写', '编写', '设计', '修改', '核对',
+    '准备', '对接', '测试', '联调', '部署', '更新', '汇总', '评审', '审查', '复核', '提交', '交'
+  ];
+  const found = [];
+  for (const v of specificVerbs) {
+    if (sentence.includes(v)) {
+      // 避免“提交”和“交”重复计入
+      if (v === '交' && found.includes('提交')) continue;
+      found.push(v);
+    }
+  }
+  return found;
+}
+
+export function detectEvidenceConflicts(evidence) {
+  const segments = splitEvidenceSegments(evidence);
+  const owners = [];
+  const deadlines = [];
+  for (const seg of segments) {
+    for (const o of extractOwners(seg)) {
+      if (!owners.includes(o)) owners.push(o);
+    }
+    for (const d of extractDeadlines(seg)) {
+      if (!deadlines.includes(d)) deadlines.push(d);
+    }
+  }
+
+  const conflictTypes = [];
+  if (owners.length > 1) conflictTypes.push('owner');
+  if (deadlines.length > 1) conflictTypes.push('dueDate');
+  return { owners, deadlines, conflictTypes, segments };
+}
+
+export function inferPriority({ dueDate, conflictNote, evidence }) {
+  if (conflictNote) return 'P0';
+  const combined = `${dueDate || ''} ${evidence || ''}`;
+  if (/(?:紧急|务必|今天|明天|提前到|本周[一二三四五]|周五前)/.test(combined)) {
+    return 'P0';
+  }
+  if (dueDate) return 'P1';
+  return 'P2';
+}
+
+export function extractCoreNouns(text) {
+  const cleaned = String(text || '').replace(/[，。！？；：:\s]/g, '');
+  const keywords = [
+    '开题报告', '实验报告', '测试报告', '调研报告', '综述报告', '项目报告', '中期报告',
+    '访谈记录', '会议纪要', '系统原型', '原型设计', '原型', '需求文档', '接口文档',
+    '接口测试', '论文初稿', '论文修改', '论文', '实验数据', '数据集', '实验方案',
+    '代码审查', '前端页面', '后端接口', '数据库', '演示文稿', 'PPT', '答辩材料', '经费预算', '报告'
+  ];
+  // 优先匹配更具体的长词，避免“开题报告”同时命中“报告”
+  const matched = [];
+  for (const kw of keywords) {
+    if (cleaned.includes(kw) && !matched.some((m) => m.includes(kw))) {
+      matched.push(kw);
+    }
+  }
+  return matched;
+}
+
+export function cleanTaskTitle(sentence, owners, deadlines) {
+  let title = String(sentence || '').replace(/[。！？；]+$/g, '').trim();
+  title = title.replace(
+    /^(?:后来|另外|然后|最后|此外|还有|同时)?(?:[\u4e00-\u9fa5]{1,3}(?:老师|同学|教授)?)?(?:补充说|强调|提出|要求|表示|说)[，,:：\s]*/g,
+    ''
+  );
+
+  for (const owner of owners) {
+    title = title.replace(new RegExp(`(?:改由|由|交给|指派给|安排给)?${owner}(?:来?负责|牵头|跟进)?(?:在)?`, 'g'), '');
+  }
+  for (const dl of deadlines) {
+    const escapedDl = dl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    title = title.replace(new RegExp(`(?:截止时间(?:提前到|推迟到|改为)?|在)?${escapedDl}`, 'g'), '');
+  }
+  title = title
+    .replace(/(?:截止时间(?:提前到|推迟到|改为)?|时间(?:提前到|推迟到|改为)?)/g, '')
+    .replace(/^[，,、：:\s的]+|[，,、：:\s]+$/g, '')
+    .replace(/[，,]{2,}/g, '，')
+    .trim();
+
+  return title || String(sentence || '').replace(/[。！？；]+$/g, '').trim();
+}
+
+/**
+ * 程序级变更句归并：当 AI 节点一把同一任务的后文修改/冲突句（含“改为/改由/提前到/补充说”等）
+ * 误拆为第二条独立任务时，按共享核心对象将其证据合并回原任务，防止漏检跨句冲突；
+ * 对不含变更词且动作不同的任务（如“整理实验数据”与“分析实验数据”）绝不合并。
+ */
+export function consolidateAmendmentTasks(tasks) {
+  if (!Array.isArray(tasks) || tasks.length <= 1) {
+    return { tasks: tasks || [], mergedCount: 0 };
+  }
+
+  const consolidated = [];
+  let mergedCount = 0;
+
+  for (const task of tasks) {
+    const ev = String(task.evidence || '').trim();
+    const hasAmendmentSignal = CONFLICT_SIGNAL_WORDS.some((w) => ev.includes(w));
+    const nouns = extractCoreNouns(`${task.title || ''} ${ev}`);
+
+    let target = null;
+    if (hasAmendmentSignal && consolidated.length > 0) {
+      if (nouns.length > 0) {
+        target = consolidated.find((prev) => prev._nouns.some((n) => nouns.includes(n)));
+      } else {
+        target = consolidated[consolidated.length - 1];
+      }
+    }
+
+    if (target) {
+      const existingSegs = splitEvidenceSegments(target.evidence);
+      const newSegs = splitEvidenceSegments(ev).filter((s) => !existingSegs.includes(s));
+      if (newSegs.length > 0) {
+        target.evidence = [...existingSegs, ...newSegs].join(EVIDENCE_SEPARATOR);
+      }
+      for (const n of nouns) {
+        if (!target._nouns.includes(n)) target._nouns.push(n);
+      }
+      mergedCount += 1;
+    } else {
+      consolidated.push({
+        id: task.id,
+        title: task.title,
+        evidence: ev,
+        _nouns: [...nouns]
+      });
+    }
+  }
+
+  const normalized = consolidated.map((t, idx) => ({
+    id: `task-${idx + 1}`,
+    title: t.title,
+    evidence: t.evidence
+  }));
+  return { tasks: normalized, mergedCount };
+}

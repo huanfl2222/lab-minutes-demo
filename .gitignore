@@ -1,0 +1,7 @@
+.env
+*.7z
+models/*.gguf
+runtime/
+data/runs.json
+data/last-system-test.json
+node_modules/

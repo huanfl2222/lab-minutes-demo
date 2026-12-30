@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LabMinutes AI — 课题组会议纪要任务核验系统</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon">&lt;/&gt;</div>
+        <div>
+          <h1>LabMinutes AI</h1>
+          <p class="subtitle">高校课题组会议纪要任务提取、原文核验与本地大模型工作流系统</p>
+        </div>
+      </div>
+      <div class="status-pills" id="healthPills">
+        <span class="pill pill-neutral">连接服务中...</span>
+      </div>
+    </div>
+    <nav class="tab-nav" aria-label="功能视图切换">
+      <button type="button" class="tab-btn active" data-tab="workbench">📋 核验工作台（6 节点工作流）</button>
+      <button type="button" class="tab-btn" data-tab="architecture">🧩 提示词与系统架构</button>
+    </nav>
+  </header>
+
+  <!-- 视图一：核验工作台 -->
+  <main id="tab-workbench" class="tab-panel active">
+    <div class="container">
+      <!-- 左栏：本地模型控制、输入、预设样例、故障注入、历史记录 -->
+      <section class="panel left-panel">
+        <div class="panel-header">
+          <h2>1. 推理引擎与会议纪要输入</h2>
+          <span class="badge">选题二：会议纪要管理</span>
+        </div>
+
+        <!-- 本地大模型控制面板 -->
+        <div class="local-llm-card" id="localLlmCard">
+          <div class="local-llm-head">
+            <div>
+              <strong>🧠 本地大模型模块（Qwen3-8B-Q4_K_M）</strong>
+              <div class="hint-text" id="localLlmMeta">正在探测本机模型与推理引擎...</div>
+            </div>
+            <span class="tag tag-warning" id="localLlmStateTag">检测中</span>
+          </div>
+          <div class="local-llm-actions">
+            <button type="button" class="btn btn-sm btn-primary" id="startLocalGpuBtn">启动 Qwen3-8B（核显加速）</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="startLocalCpuBtn">纯 CPU 启动</button>
+            <button type="button" class="btn btn-sm btn-danger-icon" id="stopLocalBtn" hidden>停止释放内存</button>
+          </div>
+          <div class="inline-error" id="localLlmError" hidden style="margin-top:8px;"></div>
+          <details id="localLogsBox" class="trace-detail" style="margin-top:6px;">
+            <summary>查看本地推理引擎日志</summary>
+            <pre id="localLlmLogs" class="trace-pre">尚未启动</pre>
+          </details>
+        </div>
+
+        <div class="preset-section">
+          <label class="field-label">快捷测试样例（覆盖课程五类测试与边界场景）</label>
+          <div class="preset-grid" id="presetButtons"></div>
+        </div>
+
+        <form id="analyzeForm" class="form-stack">
+          <div class="field">
+            <label class="field-label" for="engineSelect">本次运行使用的推理引擎</label>
+            <select id="engineSelect">
+              <option value="demo-mock">离线规则演示引擎（demo-mock，毫秒级响应）</option>
+              <option value="local-llm">本地大模型（本机 Qwen3-8B-Q4_K_M 真实推理）</option>
+              <option value="auto">自动（本地就绪优先，否则云端或演示引擎）</option>
+              <option value="live-llm">云端 OpenAI 兼容 API（需配置 .env）</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="meetingTitle">会议标题</label>
+            <input id="meetingTitle" type="text" placeholder="例如：第 12 周课题组例会" value="第 12 周课题组例会（信息缺失验收）" />
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="rawText">会议纪要原文</label>
+            <textarea id="rawText" rows="5" placeholder="粘贴组会记录原文，例如：周五前交原型。小林负责整理访谈记录。">周五前交原型。小林负责整理访谈记录。</textarea>
+          </div>
+
+          <details class="fault-box" id="faultBox">
+            <summary>异常与故障注入开关（用于复现「异常输出」与「服务超时」测试）</summary>
+            <div class="fault-controls">
+              <label class="checkbox-row">
+                <input type="checkbox" id="simInvalidFormat" />
+                <span>模拟字段改名异常（首次输出 <code>assignee</code> 替代 <code>owner</code>，触发拦截与单次修正）</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="simMisassign" />
+                <span>模拟跨句误归属（首次把相邻句子负责人错分给无负责人任务，触发原文证据拦截）</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="simDropStitch" />
+                <span>模拟漏项并串用全文证据（节点二漏掉任务 2 并拼贴全文把负责人填为小林，触发对齐校验拦截）</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="simSilentConflict" />
+                <span>模拟冲突二选一（面对矛盾原文时隐匿 <code>conflictNote</code>，触发程序冲突拦截）</span>
+              </label>
+              <div class="select-row">
+                <label for="simTimeout">模拟服务超时：</label>
+                <select id="simTimeout">
+                  <option value="none">不模拟（正常调用）</option>
+                  <option value="once">单次超时（消耗整次流程 1 次重试额度后恢复）</option>
+                  <option value="always">持续超时（达全局重试上限后停止调用并回退人工）</option>
+                </select>
+              </div>
+            </div>
+          </details>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="submitBtn">运行 6 节点 AI 核验工作流</button>
+            <button type="button" class="btn btn-ghost" id="clearBtn">清空</button>
+          </div>
+          <div class="inline-error" id="formError" hidden></div>
+        </form>
+
+        <div class="history-section">
+          <div class="panel-header sub-header">
+            <h3>历史记录（JSON 持久化）</h3>
+            <div class="history-tools">
+              <select id="historyFilter" class="filter-select" aria-label="按状态筛选历史记录">
+                <option value="all">全部状态</option>
+                <option value="needs_review">待人工确认</option>
+                <option value="completed">已核验完成</option>
+                <option value="no_tasks">未发现待办</option>
+                <option value="manual_fallback">异常回退</option>
+              </select>
+              <button type="button" class="btn-link" id="refreshHistoryBtn">刷新</button>
+            </div>
+          </div>
+          <div id="historyList" class="history-list">
+            <div class="empty-hint">暂无历史记录，请提交一条会议纪要开始运行。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右栏：指标、结果与人工确认、导出、工作流执行轨迹 -->
+      <section class="panel right-panel">
+        <div class="panel-header">
+          <h2>2. 核验结果、人工确认与工作流轨迹</h2>
+          <div class="header-right-actions">
+            <span id="unsavedBadge" class="tag tag-warning" hidden>有未保存修改</span>
+            <div id="exportActions" class="export-group" hidden>
+              <button type="button" class="btn btn-sm btn-ghost" id="copyMdBtn">复制 Markdown</button>
+              <a class="btn btn-sm btn-ghost" id="downloadMdLink" href="#" download>下载 .md</a>
+              <a class="btn btn-sm btn-ghost" id="downloadCsvLink" href="#" download>下载 .csv</a>
+            </div>
+            <span id="runIdBadge" class="badge badge-muted">未运行</span>
+          </div>
+        </div>
+
+        <div id="emptyResultState" class="empty-state">
+          <div class="empty-icon">📋</div>
+          <h3>等待运行 AI 工作流</h3>
+          <p>选择左侧推理引擎（离线演示或本机 <strong>Qwen3-8B-Q4_K_M</strong>），点击「运行 6 节点 AI 核验工作流」，即可查看结构化任务、原文证据定位、人工确认裁决与节点数据轨迹。</p>
+        </div>
+
+        <div id="resultWorkspace" hidden>
+          <div class="metrics-grid" id="metricsGrid"></div>
+          <div id="statusBanner" class="status-banner"></div>
+
+          <div class="source-preview-card">
+            <div class="card-title-row">
+              <h4>会议原文对照</h4>
+              <div>
+                <button type="button" class="btn-link" id="highlightAllBtn">高亮全部证据</button>
+                <span class="hint-text" style="margin-left: 8px;">点击下方任务「定位证据」可单项聚焦</span>
+              </div>
+            </div>
+            <div id="sourceTextDisplay" class="source-text"></div>
+          </div>
+
+          <div class="tasks-card">
+            <div class="card-title-row">
+              <h4>任务清单（契约字段：<code>owner</code> / <code>dueDate</code> / <code>priority</code> / <code>evidence</code>）</h4>
+              <button type="button" class="btn btn-sm btn-ghost" id="addTaskRowBtn">+ 手动新增任务</button>
+            </div>
+            <div class="table-wrap">
+              <table class="tasks-table">
+                <thead>
+                  <tr>
+                    <th style="width: 9%;">优先级</th>
+                    <th style="width: 21%;">任务内容 (title)</th>
+                    <th style="width: 15%;">负责人 (owner)</th>
+                    <th style="width: 17%;">截止日期 (dueDate)</th>
+                    <th style="width: 25%;">原文证据与冲突说明</th>
+                    <th style="width: 13%;">状态与操作</th>
+                  </tr>
+                </thead>
+                <tbody id="tasksTableBody"></tbody>
+              </table>
+            </div>
+
+            <div class="human-confirm-bar">
+              <input id="reviewerNote" type="text" placeholder="人工确认备注（可选，例如：导师已拍板由小王负责原型，截止周一）" />
+              <button type="button" class="btn btn-accent" id="confirmBtn">人工确认并保存结果</button>
+            </div>
+            <div class="inline-error" id="confirmWarning" hidden style="margin-top: 10px;"></div>
+            <div class="inline-success" id="confirmFeedback" hidden></div>
+          </div>
+
+          <div class="trace-card">
+            <div class="card-title-row">
+              <h4>AI 工作流执行轨迹（Trace，可展开查看节点数据传递）</h4>
+              <span class="hint-text" id="traceSummaryHint"></span>
+            </div>
+            <ol id="traceTimeline" class="trace-timeline"></ol>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- 视图二：提示词与系统架构 -->
+  <main id="tab-architecture" class="tab-panel">
+    <div class="single-container">
+      <section class="panel">
+        <div class="panel-header">
+          <h2>6 节点 AI 工作流职责与模型/程序/人工边界</h2>
+          <span class="badge">对应课程报告第二章 &amp; 第四章</span>
+        </div>
+        <div class="arch-flow">
+          <div class="arch-node node-ai">
+            <span class="arch-step">Node 1 · AI 节点一</span>
+            <strong>任务与原文证据识别</strong>
+            <p>拆解待办并锁定权威 ID 与原文子串，无待办返回空数组</p>
+          </div>
+          <div class="arch-arrow">→</div>
+          <div class="arch-node node-ai">
+            <span class="arch-step">Node 2 · AI 节点二</span>
+            <strong>负责人 / 日期 / 冲突抽取</strong>
+            <p>按节点一清单逐项补充 <code>owner</code>、<code>dueDate</code>、<code>priority</code></p>
+          </div>
+          <div class="arch-arrow">→</div>
+          <div class="arch-node node-prog">
+            <span class="arch-step">Node 3 · 程序五重校验</span>
+            <strong>契约 + 对齐 + 归属 + 日期 + 冲突</strong>
+            <p>拦截 <code>assignee</code>、漏项、串用证据、无依据日期与冲突漏报</p>
+          </div>
+          <div class="arch-arrow">→</div>
+          <div class="arch-node node-branch">
+            <span class="arch-step">Node 4 · 条件分支</span>
+            <strong>受控单次修正（≤1次）</strong>
+            <p>携节点一清单与错误原因定点修复，失败即止</p>
+          </div>
+          <div class="arch-arrow">→</div>
+          <div class="arch-node node-human">
+            <span class="arch-step">Node 5 · 人工路由</span>
+            <strong>缺口裁决 / 异常回退</strong>
+            <p>逐项校验冲突裁决与负责人完整性后方可完成</p>
+          </div>
+          <div class="arch-arrow">→</div>
+          <div class="arch-node node-store">
+            <span class="arch-step">Node 6 · 落库统计</span>
+            <strong>JSON 持久化与指标</strong>
+            <p>记录 Trace、证据匹配率、耗时与成本</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" style="margin-top: 20px;">
+        <div class="panel-header">
+          <h2>实际业务提示词一览（实时读取自 <code>src/prompts/meetingPrompts.js</code>）</h2>
+          <span class="badge">3 组实际业务 Prompt</span>
+        </div>
+        <div id="promptsCatalog" class="prompts-grid"></div>
+      </section>
+    </div>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
