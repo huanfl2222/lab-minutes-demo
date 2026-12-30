@@ -6,7 +6,7 @@ import {
 } from '../prompts/meetingPrompts.js';
 import { LlmClient, LlmTimeoutError } from './llmClient.js';
 import { validateNode1Output, validateNode2Output, evidenceExistsInSource } from './validator.js';
-import { detectEvidenceConflicts, inferPriority, consolidateAmendmentTasks } from './textRules.js';
+import { detectEvidenceConflicts, inferPriority, consolidateAmendmentTasks, buildAiProposal } from './textRules.js';
 
 /**
  * 6 节点 AI 工作流编排器（聚焦核心业务流程，支持本地 Qwen3-8B / 云端 API / 离线演示三引擎）
@@ -335,7 +335,7 @@ export class MeetingWorkflowOrchestrator {
       finalTasks = node1Tasks.map((t) => {
         const det = detectEvidenceConflicts(t.evidence);
         const hasConflict = det.conflictTypes.length > 0;
-        return {
+        const baseTask = {
           id: t.id,
           title: t.title,
           owner: null,
@@ -345,7 +345,12 @@ export class MeetingWorkflowOrchestrator {
           status: hasConflict ? 'conflict' : 'needs_owner',
           conflictNote: hasConflict ? `自动校验未通过已转人工，原句存在疑似冲突：${t.evidence}` : null,
           conflictTypes: det.conflictTypes,
-          noDueDateConfirmed: false
+          noDueDateConfirmed: false,
+          ownerUnassignedConfirmed: false
+        };
+        return {
+          ...baseTask,
+          aiProposal: buildAiProposal({ task: baseTask, rawText })
         };
       });
       return this.finalizeAndPersist({
@@ -474,7 +479,7 @@ export class MeetingWorkflowOrchestrator {
       finalTasks = node1Tasks.map((t) => {
         const det = detectEvidenceConflicts(t.evidence);
         const hasConflict = det.conflictTypes.length > 0;
-        return {
+        const baseTask = {
           id: t.id,
           title: t.title,
           owner: null,
@@ -484,7 +489,12 @@ export class MeetingWorkflowOrchestrator {
           status: hasConflict ? 'conflict' : 'needs_owner',
           conflictNote: hasConflict ? `自动校验未通过已转人工，原句存在疑似冲突：${t.evidence}` : null,
           conflictTypes: det.conflictTypes,
-          noDueDateConfirmed: false
+          noDueDateConfirmed: false,
+          ownerUnassignedConfirmed: false
+        };
+        return {
+          ...baseTask,
+          aiProposal: buildAiProposal({ task: baseTask, rawText })
         };
       });
 
@@ -534,7 +544,7 @@ export class MeetingWorkflowOrchestrator {
           reviewReasons.push(`${t.id}（「${t.title}」）原文未明确负责人，保留为空待人工补充`);
         }
 
-        return {
+        const baseTask = {
           id: t.id,
           title: t.title.trim(),
           owner,
@@ -544,23 +554,33 @@ export class MeetingWorkflowOrchestrator {
           status,
           conflictNote,
           conflictTypes: status === 'conflict' ? conflictTypes : [],
-          noDueDateConfirmed: false
+          noDueDateConfirmed: false,
+          ownerUnassignedConfirmed: false
+        };
+        return {
+          ...baseTask,
+          aiProposal: buildAiProposal({
+            task: baseTask,
+            rawText,
+            llmProposal: t.aiProposal && typeof t.aiProposal === 'object' ? t.aiProposal : null
+          })
         };
       });
 
       requiresHumanReview = reviewReasons.length > 0;
       finalStatus = requiresHumanReview ? 'needs_review' : 'completed';
+      const proposalCount = finalTasks.filter((t) => Boolean(t.aiProposal)).length;
 
       trace.push({
         node: 'node5_human_routing',
-        label: '分支路由节点5：完整性与人工确认判定',
+        label: '分支路由节点5：完整性校验与 AI 拍板建议生成',
         type: 'decision',
         status: requiresHumanReview ? 'warning' : 'success',
         durationMs: Date.now() - routeStart,
         summary: requiresHumanReview
-          ? `发现 ${reviewReasons.length} 项待人工确认项（未明确负责人保留为空 / 冲突保留原话）`
-          : '全部任务负责人、截止日期与原文证据核验通过，可直接保存展示',
-        detail: { finalStatus, reviewReasons }
+          ? `发现 ${reviewReasons.length} 项待拍板项（已自动生成 ${proposalCount} 项 AI 决策建议，支持一键拍板，无需手填）`
+          : '全部任务负责人、截止日期与原文证据核验通过，可直接归档使用',
+        detail: { finalStatus, reviewReasons, proposalCount }
       });
     }
 

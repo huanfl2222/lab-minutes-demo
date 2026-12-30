@@ -266,3 +266,140 @@ export function consolidateAmendmentTasks(tasks) {
   }));
   return { tasks: normalized, mergedCount };
 }
+
+/**
+ * 从会议全文提取参会人候选名单（用于前端快捷点选拍板，避免手动打字）
+ */
+export function extractMeetingParticipants(rawText) {
+  const participants = [];
+  const add = (name) => {
+    if (isValidOwnerCandidate(name) && !participants.includes(name)) {
+      participants.push(name);
+    }
+  };
+
+  for (const sentence of splitSentences(rawText)) {
+    for (const o of extractOwners(sentence)) {
+      add(o);
+    }
+    const speakerPattern =
+      /(?:^|[，,。！？；\s])(小[\u4e00-\u9fa5]|老[\u4e00-\u9fa5]|[\u4e00-\u9fa5]{1,2}(?:同学|老师|博士|硕士|教授))(?=(?:补充说|强调|提出|要求|表示|说|提到|认为|建议|决定|确认))/g;
+    for (const m of sentence.matchAll(speakerPattern)) {
+      add(m[1]);
+    }
+  }
+  return participants;
+}
+
+/**
+ * 生成结构化 AI 决策建议（aiProposal），严格隔离于“事实层（owner/dueDate）”：
+ * - 事实层保留原文核验结果（缺失/冲突为 null，零幻觉）
+ * - 建议层结合大模型判断与原文时序变更规则，给出推荐项、候选芯片与理由，供人工一键拍板
+ */
+export function buildAiProposal({ task, rawText, llmProposal = null }) {
+  if (!task) return null;
+  const conflictTypes = Array.isArray(task.conflictTypes) ? task.conflictTypes : [];
+  const isConflict = task.status === 'conflict' || conflictTypes.length > 0;
+  const needsOwner = !task.owner && !task.ownerUnassignedConfirmed;
+
+  if (!isConflict && !needsOwner) {
+    return null;
+  }
+
+  const evidence = String(task.evidence || '');
+  const { owners: conflictOwners, deadlines: conflictDeadlines } = detectEvidenceConflicts(evidence);
+  const participants = extractMeetingParticipants(rawText);
+  const hasAmendmentSignal = CONFLICT_SIGNAL_WORDS.some((w) => evidence.includes(w));
+
+  const rawRecOwner =
+    typeof llmProposal?.recommendedOwner === 'string' && llmProposal.recommendedOwner.trim()
+      ? llmProposal.recommendedOwner.trim()
+      : null;
+  const rawRecDue =
+    typeof llmProposal?.recommendedDueDate === 'string' && llmProposal.recommendedDueDate.trim()
+      ? llmProposal.recommendedDueDate.trim()
+      : null;
+  const rawReason =
+    typeof llmProposal?.reason === 'string' && llmProposal.reason.trim()
+      ? llmProposal.reason.trim().slice(0, 140)
+      : null;
+  const rawConf = ['high', 'medium', 'low'].includes(llmProposal?.confidence)
+    ? llmProposal.confidence
+    : null;
+
+  let recommendedOwner = task.owner || null;
+  let recommendedDueDate = task.dueDate || null;
+  let ownerUnassigned = false;
+  let noDueDate = Boolean(task.noDueDateConfirmed);
+  let ownerCandidates = [];
+  let dueDateCandidates = [];
+  const reasonParts = [];
+
+  if (conflictTypes.includes('owner')) {
+    const ordered = [...conflictOwners].reverse(); // 最新提及优先
+    if (rawRecOwner && conflictOwners.includes(rawRecOwner)) {
+      recommendedOwner = rawRecOwner;
+    } else {
+      recommendedOwner = ordered[0] || null;
+    }
+    ownerCandidates = [...new Set([recommendedOwner, ...ordered].filter(Boolean))];
+    if (recommendedOwner) {
+      reasonParts.push(
+        hasAmendmentSignal
+          ? `后文出现变更表述，建议负责人采纳最新决定「${recommendedOwner}」`
+          : `原文提及多位负责人，建议采纳较后出现的「${recommendedOwner}」`
+      );
+    }
+  } else if (needsOwner) {
+    // 若大模型结合全文上下文明确给出了高/中置信度候选人（且为本场参会人），仅作为候选建议供拍板，不写入事实层
+    const llmValidParticipant =
+      rawRecOwner &&
+      participants.includes(rawRecOwner) &&
+      llmProposal?.ownerUnassigned === false;
+
+    if (llmValidParticipant) {
+      recommendedOwner = rawRecOwner;
+      ownerUnassigned = false;
+      ownerCandidates = [...new Set([rawRecOwner, ...participants])];
+      reasonParts.push(`原句未直写负责人，AI 结合上下文建议由「${rawRecOwner}」负责，也可直接拍板为暂不指派`);
+    } else {
+      recommendedOwner = null;
+      ownerUnassigned = true;
+      ownerCandidates = [...participants];
+      reasonParts.push('原句未指定负责人，建议先拍板为「暂不指派（待认领）」完成归档，也可一键点选参会人指派');
+    }
+  }
+
+  if (conflictTypes.includes('dueDate')) {
+    const orderedDeadlines = [...conflictDeadlines].reverse(); // 最新提及优先
+    if (rawRecDue && conflictDeadlines.some((d) => deadlineMatchesEvidence(rawRecDue, d))) {
+      recommendedDueDate = rawRecDue;
+    } else {
+      recommendedDueDate = orderedDeadlines[0] || null;
+    }
+    dueDateCandidates = [...new Set([recommendedDueDate, ...orderedDeadlines].filter(Boolean))];
+    noDueDate = false;
+    if (recommendedDueDate) {
+      reasonParts.push(
+        hasAmendmentSignal
+          ? `截止时间后文已更新，建议采纳最新排期「${recommendedDueDate}」`
+          : `原文出现多个截止时间，建议采纳较后出现的「${recommendedDueDate}」`
+      );
+    }
+  }
+
+  const confidence =
+    rawConf ||
+    (isConflict ? (hasAmendmentSignal ? 'high' : 'medium') : ownerUnassigned ? 'high' : 'medium');
+
+  return {
+    recommendedOwner,
+    recommendedDueDate,
+    ownerUnassigned,
+    noDueDate,
+    ownerCandidates,
+    dueDateCandidates,
+    confidence,
+    reason: rawReason || reasonParts.join('；') || 'AI 已汇总候选方案，请直接点选或一键拍板确认'
+  };
+}

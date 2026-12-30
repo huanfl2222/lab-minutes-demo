@@ -83,10 +83,12 @@ Content-Type: `application/json; charset=utf-8`（导出接口返回 `text/markd
 }
 ```
 - **逐项裁决校验规则**：
-  - 预校验每行必须为对象、非空 `title`、唯一 `id`、合法 `priority`；`noDueDateConfirmed` 必须严格为布尔值且不得与非空 `dueDate` 同时提交；禁止篡改既有任务权威 `evidence`，新增任务若绑定原句必须精确命中原文；失败返回 `400` 及精确 `rowIndex` 与 `field`；
-  - 原任务存在 `owner` 冲突时，必须填写最终 `owner`，否则保持 `status: "conflict"`；
-  - 原任务存在 `dueDate` 冲突时，必须填写最终 `dueDate` **或** 显式传入 `noDueDateConfirmed: true`（暂不设截止日），否则保持 `status: "conflict"`；双重冲突支持分步裁决并独立持久化 `noDueDateConfirmed`；若后续撤销「暂不设截止日」且未填日期，自动依据原始冲突维度恢复 `status: "conflict"`；
-  - 仅当所有任务均无未裁决冲突且已填写 `owner` 时，整单 `status` 转为 `"completed"`，否则保持 `"needs_review"`。
+  - 预校验每行必须为对象、非空 `title`、唯一 `id`、合法 `priority`；`noDueDateConfirmed` 与 `ownerUnassignedConfirmed` 必须严格为布尔值，且分别不得与非空 `dueDate` / 非空 `owner` 同时提交；禁止篡改既有任务权威 `evidence`，新增任务若绑定原句必须精确命中原文；失败返回 `400` 及精确 `rowIndex` 与 `field`；
+  - 原任务存在 `owner` 冲突时，必须填写最终 `owner` **或** 显式传入 `ownerUnassignedConfirmed: true`（暂不指派/待认领），否则保持 `status: "conflict"`；
+  - 原任务存在 `dueDate` 冲突时，必须填写最终 `dueDate` **或** 显式传入 `noDueDateConfirmed: true`（暂不设截止日），否则保持 `status: "conflict"`；双重冲突支持分步裁决并独立持久化裁决标记；若后续撤销且未填具体值，自动依据原始冲突维度恢复 `status: "conflict"`；
+  - 对于无冲突但缺负责人的任务，允许传入具体 `owner` 或 `ownerUnassignedConfirmed: true` 直接拍板完成，无需强迫用户手填人名；
+  - 仅当所有任务均无未裁决冲突且已明确负责人（或已拍板暂不指派）时，整单 `status` 转为 `"completed"`，否则保持 `"needs_review"`。
+- **AI 决策建议层（`aiProposal`）**：`POST /api/analyze` 在严守事实层防幻觉底线（缺失/冲突仍为 `null`）的前提下，为每条待拍板项额外输出 `aiProposal`（含 `recommendedOwner`、`recommendedDueDate`、`ownerUnassigned`、`ownerCandidates`、`dueDateCandidates`、`confidence`、`reason`），供前端零打字一键拍板。
 - **GET `/api/health`** 额外返回非敏感超时配置 `localTimeoutMs`、`cloudTimeoutMs` 及 `maxTimeoutRetries`，供前端运行进度面板动态展示。
 
 ---
@@ -104,3 +106,4 @@ Content-Type: `application/json; charset=utf-8`（导出接口返回 `text/markd
 - `400 BAD_REQUEST`：`rawText` 为空/超长、JSON 非法、`tasks` 非数组、请求了未启动的 `local-llm` 或未配密钥的 `live-llm`。
 - `404 NOT_FOUND`：记录或接口不存在。
 - **v0.4 变更说明**：精简移除 `/api/compare` 与 `/api/benchmark` 对比评测接口；新增 `conflictTypes`、`noDueDateConfirmed` 字段与 `no_tasks` 状态；收紧全流程共享超时重试上限与上下游任务对齐校验。
+- **v0.6 变更说明**：新增 `aiProposal`（AI 决策建议层，严格与事实层隔离）与 `ownerUnassignedConfirmed`（暂不指派合法拍板态），支持本地模型拟定完整拍板方案、人工一键拍板归档。

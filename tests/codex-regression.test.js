@@ -13,7 +13,9 @@ import {
   computeTriageSummary,
   findNextPendingTaskId,
   resolveEffectiveEngineInfo,
-  createAsyncGuard
+  createAsyncGuard,
+  applyAiProposalToTask,
+  applyAllAiProposals
 } from '../public/uiState.js';
 
 async function withTempApp(fn) {
@@ -422,5 +424,112 @@ test('CR04 & CR08. 撤销「暂不设截止日」恢复原日期冲突，以及�
       body: JSON.stringify({ tasks: created.tasks })
     });
     assert.equal(patchDeleted.status, 404);
+  });
+});
+
+test('v0.6.0 AI 决策建议与零打字一键拍板闭环（冲突推荐 + 暂不指派合法归档）', async () => {
+  await withTempApp(async ({ baseUrl }) => {
+    // 场景 A：双重变更冲突 -> 事实层保持 null，AI 建议层精准推荐最新负责人与排期，一键采纳直接完成
+    const rawDouble = '下周三前提交开题报告，由小张负责。后来王老师补充说，开题报告改由小李负责，截止时间提前到下周一。';
+    const dRun = await (
+      await fetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '双重变更AI拍板', rawText: rawDouble, engine: 'demo-mock' })
+      })
+    ).json();
+
+    assert.equal(dRun.status, 'needs_review');
+    assert.equal(dRun.tasks[0].owner, null);
+    assert.equal(dRun.tasks[0].dueDate, null);
+    assert.ok(dRun.tasks[0].aiProposal);
+    assert.equal(dRun.tasks[0].aiProposal.recommendedOwner, '小李');
+    assert.equal(dRun.tasks[0].aiProposal.recommendedDueDate, '下周一');
+    assert.deepEqual(dRun.tasks[0].aiProposal.ownerCandidates, ['小李', '小张']);
+    assert.deepEqual(dRun.tasks[0].aiProposal.dueDateCandidates, ['下周一', '下周三前']);
+    assert.equal(dRun.tasks[0].aiProposal.confidence, 'high');
+
+    const appliedDouble = applyAllAiProposals(dRun.tasks);
+    const dConfirmed = await (
+      await fetch(`${baseUrl}/api/runs/${dRun.id}/confirm`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tasks: appliedDouble, reviewerNote: '采纳 AI 预判建议并一键拍板' })
+      })
+    ).json();
+    assert.equal(dConfirmed.status, 'completed');
+    assert.equal(dConfirmed.tasks[0].owner, '小李');
+    assert.equal(dConfirmed.tasks[0].dueDate, '下周一');
+    assert.equal(dConfirmed.tasks[0].aiProposal, null);
+
+    // 场景 B：信息缺失 -> AI 建议「暂不指派（待认领）」并附参会人候选，一键拍板无需手填人名即可完成
+    const rawMissing = '周五前交原型。小林负责整理访谈记录。';
+    const mRun = await (
+      await fetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '信息缺失一键拍板', rawText: rawMissing, engine: 'demo-mock' })
+      })
+    ).json();
+
+    assert.equal(mRun.tasks[0].owner, null);
+    assert.ok(mRun.tasks[0].aiProposal);
+    assert.equal(mRun.tasks[0].aiProposal.recommendedOwner, null);
+    assert.equal(mRun.tasks[0].aiProposal.ownerUnassigned, true);
+    assert.ok(mRun.tasks[0].aiProposal.ownerCandidates.includes('小林'));
+    assert.equal(mRun.tasks[1].aiProposal, null);
+
+    const appliedMissing = applyAllAiProposals(mRun.tasks);
+    assert.equal(appliedMissing[0].owner, null);
+    assert.equal(appliedMissing[0].ownerUnassignedConfirmed, true);
+    assert.equal(computeTriageSummary(appliedMissing).pendingCount, 0);
+
+    const mConfirmed = await (
+      await fetch(`${baseUrl}/api/runs/${mRun.id}/confirm`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tasks: appliedMissing })
+      })
+    ).json();
+    assert.equal(mConfirmed.status, 'completed');
+    assert.equal(mConfirmed.requiresHumanReview, false);
+    assert.equal(mConfirmed.tasks[0].owner, null);
+    assert.equal(mConfirmed.tasks[0].ownerUnassignedConfirmed, true);
+    assert.equal(mConfirmed.tasks[0].status, 'manual_confirmed');
+
+    // 导出验证
+    const md = await (await fetch(`${baseUrl}/api/runs/${mRun.id}/export?format=md`)).text();
+    assert.ok(md.includes('暂不指派'));
+    const csv = await (await fetch(`${baseUrl}/api/runs/${mRun.id}/export?format=csv`)).text();
+    assert.ok(csv.includes('暂不指派'));
+
+    // 严格校验：非布尔值 / 与具体负责人互斥 / 撤销恢复 needs_owner
+    const badBool = await fetch(`${baseUrl}/api/runs/${mRun.id}/confirm`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tasks: [{ ...mConfirmed.tasks[0], ownerUnassignedConfirmed: 'true' }, mConfirmed.tasks[1]] })
+    });
+    assert.equal(badBool.status, 400);
+    assert.equal((await badBool.json()).field, 'ownerUnassignedConfirmed');
+
+    const badBoth = await fetch(`${baseUrl}/api/runs/${mRun.id}/confirm`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tasks: [{ ...mConfirmed.tasks[0], owner: '小王', ownerUnassignedConfirmed: true }, mConfirmed.tasks[1]] })
+    });
+    assert.equal(badBoth.status, 400);
+    assert.equal((await badBoth.json()).field, 'owner');
+
+    const revoked = await (
+      await fetch(`${baseUrl}/api/runs/${mRun.id}/confirm`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tasks: [{ ...mConfirmed.tasks[0], owner: null, ownerUnassignedConfirmed: false }, mConfirmed.tasks[1]] })
+      })
+    ).json();
+    assert.equal(revoked.status, 'needs_review');
+    assert.equal(revoked.tasks[0].status, 'needs_owner');
+    assert.equal(revoked.tasks[0].ownerUnassignedConfirmed, false);
+    assert.ok(revoked.tasks[0].aiProposal);
   });
 });

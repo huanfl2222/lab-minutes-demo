@@ -60,11 +60,12 @@ export function computeHighlightRanges(rawText, evidences = []) {
 }
 
 export function normalizeTaskForEditor(task) {
+  const owner = typeof task.owner === 'string' && task.owner.trim() ? task.owner.trim() : null;
   const dueDate = typeof task.dueDate === 'string' && task.dueDate.trim() ? task.dueDate.trim() : null;
   return {
     id: String(task.id || '').trim(),
     title: String(task.title || '').trim(),
-    owner: typeof task.owner === 'string' && task.owner.trim() ? task.owner.trim() : null,
+    owner,
     dueDate,
     priority: ['P0', 'P1', 'P2'].includes(task.priority) ? task.priority : 'P1',
     evidence: String(task.evidence || '').trim(),
@@ -72,13 +73,21 @@ export function normalizeTaskForEditor(task) {
     conflictNote: task.conflictNote ? String(task.conflictNote) : null,
     conflictTypes: Array.isArray(task.conflictTypes) ? [...task.conflictTypes] : [],
     noDueDateConfirmed: dueDate ? false : Boolean(task.noDueDateConfirmed),
+    ownerUnassignedConfirmed: owner ? false : Boolean(task.ownerUnassignedConfirmed),
+    aiProposal: task.aiProposal && typeof task.aiProposal === 'object' ? { ...task.aiProposal } : null,
     isManualNew: Boolean(task.isManualNew)
   };
 }
 
 export function isTaskPending(task) {
-  const hasConflict = task.status === 'conflict' || (Array.isArray(task.conflictTypes) && task.conflictTypes.length > 0);
-  const missingOwner = !task.owner;
+  const conflictTypes = Array.isArray(task.conflictTypes) ? task.conflictTypes : [];
+  const unresolvedOwnerConflict = conflictTypes.includes('owner') && !task.owner && !task.ownerUnassignedConfirmed;
+  const unresolvedDueConflict = conflictTypes.includes('dueDate') && !task.dueDate && !task.noDueDateConfirmed;
+  const hasConflict =
+    unresolvedOwnerConflict ||
+    unresolvedDueConflict ||
+    (task.status === 'conflict' && conflictTypes.length === 0);
+  const missingOwner = !task.owner && !task.ownerUnassignedConfirmed;
   return hasConflict || missingOwner;
 }
 
@@ -88,10 +97,16 @@ export function computeTriageSummary(tasks = []) {
   let doneCount = 0;
 
   for (const t of tasks) {
-    const hasConflict = t.status === 'conflict' || (Array.isArray(t.conflictTypes) && t.conflictTypes.length > 0);
+    const conflictTypes = Array.isArray(t.conflictTypes) ? t.conflictTypes : [];
+    const unresolvedOwnerConflict = conflictTypes.includes('owner') && !t.owner && !t.ownerUnassignedConfirmed;
+    const unresolvedDueConflict = conflictTypes.includes('dueDate') && !t.dueDate && !t.noDueDateConfirmed;
+    const hasConflict =
+      unresolvedOwnerConflict ||
+      unresolvedDueConflict ||
+      (t.status === 'conflict' && conflictTypes.length === 0);
     if (hasConflict) {
       conflictCount += 1;
-    } else if (!t.owner) {
+    } else if (!t.owner && !t.ownerUnassignedConfirmed) {
       missingOwnerCount += 1;
     } else {
       doneCount += 1;
@@ -105,6 +120,48 @@ export function computeTriageSummary(tasks = []) {
     doneCount,
     pendingCount: conflictCount + missingOwnerCount
   };
+}
+
+/**
+ * 将单条任务的 AI 决策建议应用为待提交状态（人工只需一键拍板，无需手填）
+ */
+export function applyAiProposalToTask(rawTask) {
+  const task = normalizeTaskForEditor(rawTask);
+  if (!isTaskPending(task)) return task;
+
+  const proposal = task.aiProposal || {};
+  const next = { ...task, conflictTypes: [...task.conflictTypes] };
+
+  if (next.conflictTypes.includes('owner') || (!next.owner && !next.ownerUnassignedConfirmed)) {
+    if (proposal.recommendedOwner) {
+      next.owner = String(proposal.recommendedOwner).trim();
+      next.ownerUnassignedConfirmed = false;
+    } else {
+      next.owner = null;
+      next.ownerUnassignedConfirmed = true;
+    }
+    next.conflictTypes = next.conflictTypes.filter((c) => c !== 'owner');
+  }
+
+  if (next.conflictTypes.includes('dueDate')) {
+    if (proposal.recommendedDueDate) {
+      next.dueDate = String(proposal.recommendedDueDate).trim();
+      next.noDueDateConfirmed = false;
+    } else {
+      next.dueDate = null;
+      next.noDueDateConfirmed = true;
+    }
+    next.conflictTypes = next.conflictTypes.filter((c) => c !== 'dueDate');
+  }
+
+  if (!isTaskPending(next)) {
+    next.status = 'manual_confirmed';
+  }
+  return next;
+}
+
+export function applyAllAiProposals(tasks = []) {
+  return tasks.map((t) => applyAiProposalToTask(t));
 }
 
 /**

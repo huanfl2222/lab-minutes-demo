@@ -8,7 +8,7 @@ import { LocalLlmManager } from './workflow/localLlmManager.js';
 import { MeetingWorkflowOrchestrator } from './workflow/orchestrator.js';
 import { exportRunToMarkdown, exportRunToCsv } from './workflow/exporter.js';
 import { getPromptCatalog } from './prompts/meetingPrompts.js';
-import { detectEvidenceConflicts } from './workflow/textRules.js';
+import { detectEvidenceConflicts, buildAiProposal } from './workflow/textRules.js';
 import { evidenceExistsInSource } from './workflow/validator.js';
 
 const MIME_TYPES = {
@@ -71,7 +71,7 @@ function resolveOriginalConflictTypes(prevTask) {
   for (const ct of fromEvidence) types.add(ct);
 
   if (types.size === 0 && (prevTask.status === 'conflict' || Boolean(prevTask.conflictNote))) {
-    if (!prevTask.owner) types.add('owner');
+    if (!prevTask.owner && !prevTask.ownerUnassignedConfirmed) types.add('owner');
     if (!prevTask.dueDate && !prevTask.noDueDateConfirmed) types.add('dueDate');
   }
   return [...types];
@@ -304,13 +304,32 @@ export function createAppServer(customConfig = null) {
             });
           }
 
-          // R09: 严格校验布尔类型与日期互斥
+          // R09: 严格校验布尔类型与日期/负责人互斥
           if (t.noDueDateConfirmed !== undefined && typeof t.noDueDateConfirmed !== 'boolean') {
             return sendJson(res, 400, {
               error: 'BAD_REQUEST',
               message: `第 ${rowNum} 行无截止日裁决（noDueDateConfirmed）必须为布尔值 true 或 false`,
               rowIndex: idx,
               field: 'noDueDateConfirmed'
+            });
+          }
+
+          if (t.ownerUnassignedConfirmed !== undefined && typeof t.ownerUnassignedConfirmed !== 'boolean') {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行暂不指派裁决（ownerUnassignedConfirmed）必须为布尔值 true 或 false`,
+              rowIndex: idx,
+              field: 'ownerUnassignedConfirmed'
+            });
+          }
+
+          const normOwner = typeof t.owner === 'string' && t.owner.trim() ? t.owner.trim() : null;
+          if (t.ownerUnassignedConfirmed === true && normOwner !== null) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行同时填写了负责人「${normOwner}」与「暂不指派」，请二选一`,
+              rowIndex: idx,
+              field: 'owner'
             });
           }
 
@@ -378,7 +397,7 @@ export function createAppServer(customConfig = null) {
             const owner = typeof t.owner === 'string' && t.owner.trim() ? t.owner.trim() : null;
             const dueDate = typeof t.dueDate === 'string' && t.dueDate.trim() ? t.dueDate.trim() : null;
 
-            // R03: 独立计算并持久化 noDueDateConfirmed；仅当填写了新日期或显式传 false 时撤销
+            // R03: 独立计算并持久化 noDueDateConfirmed 与 ownerUnassignedConfirmed
             let noDueDateConfirmed = false;
             if (dueDate !== null) {
               noDueDateConfirmed = false;
@@ -388,6 +407,17 @@ export function createAppServer(customConfig = null) {
               noDueDateConfirmed = false;
             } else {
               noDueDateConfirmed = Boolean(prevTask?.noDueDateConfirmed);
+            }
+
+            let ownerUnassignedConfirmed = false;
+            if (owner !== null) {
+              ownerUnassignedConfirmed = false;
+            } else if (t.ownerUnassignedConfirmed === true) {
+              ownerUnassignedConfirmed = true;
+            } else if (t.ownerUnassignedConfirmed === false) {
+              ownerUnassignedConfirmed = false;
+            } else {
+              ownerUnassignedConfirmed = Boolean(prevTask?.ownerUnassignedConfirmed);
             }
 
             const trustedPrevEv = prevTask ? String(prevTask.evidence || '').trim() : '';
@@ -403,7 +433,7 @@ export function createAppServer(customConfig = null) {
                 : null);
 
             const remainingConflictTypes = [];
-            if (originalConflictTypes.includes('owner') && !owner) {
+            if (originalConflictTypes.includes('owner') && !owner && !ownerUnassignedConfirmed) {
               remainingConflictTypes.push('owner');
             }
             if (originalConflictTypes.includes('dueDate') && !dueDate && !noDueDateConfirmed) {
@@ -413,14 +443,14 @@ export function createAppServer(customConfig = null) {
             if (remainingConflictTypes.length > 0) {
               const reasonParts = [];
               if (remainingConflictTypes.includes('owner')) {
-                reasonParts.push('负责人冲突尚未指定最终负责人');
+                reasonParts.push('负责人冲突尚未拍板（请点选负责人或选择「暂不指派」）');
               }
               if (remainingConflictTypes.includes('dueDate')) {
-                reasonParts.push('截止日期冲突尚未裁决（请填写最终日期或勾选「暂不设截止日」）');
+                reasonParts.push('截止日期冲突尚未拍板（请点选最终日期或选择「暂不设截止日」）');
               }
               reviewReasons.push(`${id}（「${title}」）${reasonParts.join('，且')}`);
 
-              return {
+              const pendingConflictTask = {
                 id,
                 title,
                 owner,
@@ -432,13 +462,22 @@ export function createAppServer(customConfig = null) {
                 originalConflictNote,
                 conflictTypes: remainingConflictTypes,
                 originalConflictTypes,
-                noDueDateConfirmed
+                noDueDateConfirmed,
+                ownerUnassignedConfirmed
+              };
+              return {
+                ...pendingConflictTask,
+                aiProposal: buildAiProposal({
+                  task: pendingConflictTask,
+                  rawText: existing.rawText,
+                  llmProposal: prevTask?.aiProposal || null
+                })
               };
             }
 
-            if (!owner) {
-              reviewReasons.push(`${id}（「${title}」）仍未填写负责人`);
-              return {
+            if (!owner && !ownerUnassignedConfirmed) {
+              reviewReasons.push(`${id}（「${title}」）尚未拍板负责人（可点选参会人或选择「暂不指派」）`);
+              const pendingOwnerTask = {
                 id,
                 title,
                 owner: null,
@@ -450,7 +489,16 @@ export function createAppServer(customConfig = null) {
                 originalConflictNote,
                 conflictTypes: [],
                 originalConflictTypes,
-                noDueDateConfirmed
+                noDueDateConfirmed,
+                ownerUnassignedConfirmed: false
+              };
+              return {
+                ...pendingOwnerTask,
+                aiProposal: buildAiProposal({
+                  task: pendingOwnerTask,
+                  rawText: existing.rawText,
+                  llmProposal: prevTask?.aiProposal || null
+                })
               };
             }
 
@@ -466,7 +514,9 @@ export function createAppServer(customConfig = null) {
               originalConflictNote,
               conflictTypes: [],
               originalConflictTypes,
-              noDueDateConfirmed
+              noDueDateConfirmed,
+              ownerUnassignedConfirmed,
+              aiProposal: null
             };
           });
 

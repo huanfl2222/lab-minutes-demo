@@ -13,6 +13,12 @@ const STATUS_MAP = {
   manual_confirmed: '人工已确认'
 };
 
+function formatOwnerText(task) {
+  if (task.owner) return task.owner;
+  if (task.ownerUnassignedConfirmed) return '暂不指派（已拍板待认领）';
+  return '*(待确认)*';
+}
+
 function formatDueText(task) {
   if (task.dueDate) return task.dueDate;
   if (task.noDueDateConfirmed) return '暂不设截止日（人工已裁决）';
@@ -54,7 +60,7 @@ export function exportRunToMarkdown(record) {
   );
 
   for (const t of record.tasks) {
-    const owner = t.owner || '*(待确认)*';
+    const owner = formatOwnerText(t);
     const due = formatDueText(t);
     const prio = t.priority || 'P1';
     const status = STATUS_MAP[t.status] || t.status;
@@ -72,7 +78,11 @@ export function exportRunToMarkdown(record) {
 
   lines.push('', '## 待办勾选列表（可直接粘贴至课题组群聊）', '');
   for (const t of record.tasks) {
-    const ownerTag = t.owner ? `@${t.owner}` : '@待认领';
+    const ownerTag = t.owner
+      ? `@${t.owner}`
+      : t.ownerUnassignedConfirmed
+        ? '@待认领（已拍板暂不指派）'
+        : '@待认领';
     const dueTag = t.dueDate
       ? `（截止：${t.dueDate}）`
       : t.noDueDateConfirmed
@@ -107,7 +117,7 @@ export function exportRunToCsv(record) {
     t.id,
     t.priority || 'P1',
     t.title,
-    t.owner ?? '',
+    t.owner ?? (t.ownerUnassignedConfirmed ? '暂不指派（待认领）' : ''),
     t.dueDate ?? (t.noDueDateConfirmed ? '暂不设截止日' : ''),
     STATUS_MAP[t.status] || t.status,
     t.evidence || '',

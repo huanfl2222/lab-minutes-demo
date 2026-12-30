@@ -58,8 +58,12 @@
         </div>
 
         <div class="preset-section">
-          <label class="field-label">快捷测试样例（覆盖课程五类测试与边界场景）</label>
+          <label class="field-label">快捷业务场景（体验 AI 全自动核验与一键拍板）</label>
           <div class="preset-grid" id="presetButtons"></div>
+          <details class="fault-presets-box" id="faultPresetsBox">
+            <summary>课程验收演练：异常拦截与服务超时样例（4 项）</summary>
+            <div class="preset-grid" id="faultPresetButtons" style="margin-top:8px;"></div>
+          </details>
         </div>
 
         <form id="analyzeForm" class="form-stack">
@@ -190,15 +194,27 @@
         <div id="resultWorkspace" hidden>
           <div id="statusBanner" class="status-banner" aria-live="polite"></div>
 
-          <!-- R16: 任务优先分诊条（待裁决数 / 缺负责人数 / 仅看待处理 / 下一项跳转） -->
+          <!-- AI 预判方案与人工一键拍板横幅 -->
+          <div class="signoff-bar" id="signoffBar" hidden>
+            <div class="signoff-info">
+              <strong id="signoffTitle">🤖 AI 已为您预拟全部拍板方案</strong>
+              <p id="signoffSubtitle">无需手动填写负责人或日期：核对无误可直接一键拍板归档，也可点击下方候选标签调整。</p>
+            </div>
+            <div class="signoff-actions">
+              <button type="button" class="btn btn-primary" id="approveAllAiBtn">✨ 一键采纳全部 AI 建议并拍板</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="prefillAllAiBtn">先预填再微调</button>
+            </div>
+          </div>
+
+          <!-- R16: 任务优先分诊条（待拍板数 / 缺负责人数 / 仅看待拍板 / 下一项跳转） -->
           <div class="triage-bar" id="triageBar">
             <div class="triage-counts" id="triageCounts"></div>
             <div class="triage-controls">
               <div class="segmented" role="group" aria-label="任务筛选">
                 <button type="button" class="seg-btn active" id="filterAllTasksBtn">全部任务</button>
-                <button type="button" class="seg-btn" id="filterPendingTasksBtn">仅看待处理</button>
+                <button type="button" class="seg-btn" id="filterPendingTasksBtn">仅看待拍板</button>
               </div>
-              <button type="button" class="btn btn-sm btn-accent" id="jumpNextPendingBtn">定位下一项待处理 ↓</button>
+              <button type="button" class="btn btn-sm btn-accent" id="jumpNextPendingBtn">定位下一项待拍板 ↓</button>
             </div>
           </div>
 
@@ -239,8 +255,8 @@
 
             <div class="sticky-confirm-wrap">
               <div class="human-confirm-bar">
-                <input id="reviewerNote" type="text" placeholder="人工确认备注（可选，例如：导师已拍板由小王负责原型，截止周一）" />
-                <button type="button" class="btn btn-accent" id="confirmBtn">人工确认并保存结果</button>
+                <input id="reviewerNote" type="text" placeholder="拍板备注（可选，例如：采纳 AI 建议，本周例会任务归档）" />
+                <button type="button" class="btn btn-accent" id="confirmBtn">确认拍板并归档</button>
               </div>
               <div class="inline-error" id="confirmWarning" role="alert" hidden style="margin-top: 8px;"></div>
               <div class="inline-success" id="confirmFeedback" role="status" hidden></div>
