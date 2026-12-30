@@ -274,3 +274,196 @@ export function createAsyncGuard() {
     }
   };
 }
+
+/**
+ * R02/R04/R13/R14/R21: 跨周看板纯状态协调器
+ * - 复合键 (runId, taskId) 锁集合：在看板与列表视图切换和重绘期间保持幂等去重
+ * - 待请求筛选 (pendingFilters) 与已提交展示快照 (committedFilters) 分离：导出与视图切换严格使用已提交快照
+ * - 复制请求序号守卫与失效筛选检测（会议/成员消失时自动发现并清理）
+ */
+export function createBoardControllerState() {
+  const defaultFilters = () => ({
+    owner: '',
+    priority: '',
+    progress: '',
+    runId: '',
+    q: '',
+    includePending: false
+  });
+
+  let pendingFilters = defaultFilters();
+  let committedFilters = defaultFilters();
+  let viewMode = 'kanban';
+  let filterVersion = 0;
+  let loadSeq = 0;
+  let copySeq = 0;
+  let navSeq = 0;
+  let claimSessionSeq = 0;
+  let isLoading = false;
+  let isStale = false;
+  const inFlightTasks = new Set();
+
+  const taskKey = (runId, taskId) => `${String(runId)}::${String(taskId)}`;
+
+  return {
+    getPendingFilters() {
+      return { ...pendingFilters };
+    },
+    getCommittedFilters() {
+      return { ...committedFilters };
+    },
+    getViewMode() {
+      return viewMode;
+    },
+    setViewMode(mode) {
+      viewMode = mode === 'list' ? 'list' : 'kanban';
+    },
+    isLoading() {
+      return isLoading;
+    },
+    isStale() {
+      return isStale;
+    },
+    updateFilter(patch) {
+      pendingFilters = { ...pendingFilters, ...patch };
+      filterVersion += 1;
+      copySeq += 1; // R14: 筛选变化立即使进行中的旧复制请求失效
+      isStale = true;
+      return { ...pendingFilters };
+    },
+    resetFilters() {
+      const keepPending = pendingFilters.includePending;
+      pendingFilters = { ...defaultFilters(), includePending: keepPending };
+      filterVersion += 1;
+      copySeq += 1;
+      isStale = true;
+      return { ...pendingFilters };
+    },
+    beginLoad() {
+      loadSeq += 1;
+      isLoading = true;
+      return {
+        seq: loadSeq,
+        startFilterVersion: filterVersion,
+        filtersSnapshot: { ...pendingFilters }
+      };
+    },
+    commitLoad(token) {
+      if (token.seq !== loadSeq) return false;
+      committedFilters = { ...token.filtersSnapshot };
+      isLoading = false;
+      // R04: 若请求返回前防抖窗口内又修改了筛选，保持 isStale=true 禁止导出失配数据
+      isStale = token.startFilterVersion !== filterVersion;
+      return true;
+    },
+    failLoad(token) {
+      if (token.seq !== loadSeq) return false;
+      isLoading = false;
+      isStale = true;
+      return true;
+    },
+    reconcileAgainstBoard(board) {
+      const validMeetingIds = new Set((board?.meetings || []).map((m) => m.id));
+      const validMemberKeys = new Set((board?.members || []).map((m) => m.key));
+      let changed = false;
+      if (pendingFilters.runId && !validMeetingIds.has(pendingFilters.runId)) {
+        pendingFilters.runId = '';
+        changed = true;
+      }
+      if (pendingFilters.owner && !validMemberKeys.has(pendingFilters.owner)) {
+        pendingFilters.owner = '';
+        changed = true;
+      }
+      if (changed) {
+        filterVersion += 1;
+        copySeq += 1;
+        isStale = true;
+      }
+      return changed;
+    },
+    tryLockTask(runId, taskId) {
+      const k = taskKey(runId, taskId);
+      if (inFlightTasks.has(k)) return false;
+      inFlightTasks.add(k);
+      return true;
+    },
+    unlockTask(runId, taskId) {
+      inFlightTasks.delete(taskKey(runId, taskId));
+    },
+    isTaskLocked(runId, taskId) {
+      return inFlightTasks.has(taskKey(runId, taskId));
+    },
+    beginCopy(label) {
+      copySeq += 1;
+      return {
+        seq: copySeq,
+        startFilterVersion: filterVersion,
+        filtersSnapshot: { ...committedFilters },
+        label
+      };
+    },
+    isCopyCurrent(token) {
+      return token.seq === copySeq && token.startFilterVersion === filterVersion;
+    },
+    beginNav() {
+      navSeq += 1;
+      return navSeq;
+    },
+    cancelNav() {
+      navSeq += 1;
+      return navSeq;
+    },
+    isNavCurrent(seq) {
+      return seq === navSeq;
+    },
+    // R05: 认领弹窗会话序号守卫，防止关闭旧弹窗并打开新任务弹窗后被延迟响应污染
+    beginClaimSession() {
+      claimSessionSeq += 1;
+      return claimSessionSeq;
+    },
+    cancelClaimSession() {
+      claimSessionSeq += 1;
+      return claimSessionSeq;
+    },
+    isClaimSessionCurrent(seq) {
+      return seq === claimSessionSeq;
+    }
+  };
+}
+
+/**
+ * R01/R03: 将看板 PATCH 结果安全合并进工作台当前记录
+ * - 若服务端返回完整最新 run，直接采用完整记录确保多窗口并发修改全部同步；
+ * - 若仅传单任务，仅当本地 updatedAt 与 previousUpdatedAt 一致时才推进版本号，绝不掩盖其他窗口的并发修改。
+ */
+export function mergeBoardTaskIntoRun(run, updatedTask, updatedAt, { previousUpdatedAt = null, fullRun = null } = {}) {
+  if (!run) return run;
+  if (fullRun && fullRun.id === run.id) {
+    return {
+      ...fullRun,
+      tasks: Array.isArray(fullRun.tasks) ? fullRun.tasks.map((t) => ({ ...t })) : []
+    };
+  }
+  if (!updatedTask) return run;
+  const targetId = String(updatedTask.id || '').trim();
+  const nextTasks = (run.tasks || []).map((t) =>
+    String(t.id || '').trim() === targetId
+      ? {
+          ...t,
+          owner: updatedTask.owner ?? null,
+          ownerUnassignedConfirmed: Boolean(updatedTask.ownerUnassignedConfirmed),
+          progress: updatedTask.progress || t.progress || 'todo',
+          progressUpdatedAt: updatedTask.progressUpdatedAt || null,
+          status: updatedTask.status || t.status,
+          conflictTypes: Array.isArray(updatedTask.conflictTypes) ? [...updatedTask.conflictTypes] : t.conflictTypes,
+          aiProposal: updatedTask.aiProposal ?? t.aiProposal ?? null
+        }
+      : t
+  );
+  const canAdvanceVersion = !previousUpdatedAt || !run.updatedAt || run.updatedAt === previousUpdatedAt;
+  return {
+    ...run,
+    tasks: nextTasks,
+    updatedAt: canAdvanceVersion ? (updatedAt || run.updatedAt) : run.updatedAt
+  };
+}

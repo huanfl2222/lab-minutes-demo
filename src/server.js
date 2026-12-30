@@ -10,6 +10,29 @@ import { exportRunToMarkdown, exportRunToCsv } from './workflow/exporter.js';
 import { getPromptCatalog } from './prompts/meetingPrompts.js';
 import { detectEvidenceConflicts, buildAiProposal } from './workflow/textRules.js';
 import { evidenceExistsInSource } from './workflow/validator.js';
+import {
+  ALLOWED_PROGRESS,
+  normalizeProgress,
+  isReservedOwnerName,
+  parseBoardQueryFilters,
+  aggregateBoardData,
+  exportBoardToMarkdown,
+  exportBoardToCsv
+} from './workflow/boardAggregator.js';
+
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function safeDecodePathParam(raw, paramName = 'id') {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw Object.assign(new Error(`URL 路径参数 ${paramName} 包含非法百分号编码`), {
+      statusCode: 400
+    });
+  }
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -125,6 +148,9 @@ export function createAppServer(customConfig = null) {
 
       if (req.method === 'POST' && pathname === '/api/local-llm/start') {
         const body = await readJsonBody(req);
+        if (!isPlainObject(body)) {
+          return sendJson(res, 400, { error: 'BAD_REQUEST', message: '请求体必须为 JSON 对象' });
+        }
         try {
           const status = await localLlmManager.start({
             modelName: body.modelName || null,
@@ -154,6 +180,9 @@ export function createAppServer(customConfig = null) {
       // API 4: 执行 6 节点会议纪要分析工作流
       if (req.method === 'POST' && pathname === '/api/analyze') {
         const body = await readJsonBody(req);
+        if (!isPlainObject(body)) {
+          return sendJson(res, 400, { error: 'BAD_REQUEST', message: '请求体必须为 JSON 对象' });
+        }
         if (typeof body.rawText !== 'string' || !body.rawText.trim()) {
           return sendJson(res, 400, {
             error: 'BAD_REQUEST',
@@ -186,15 +215,173 @@ export function createAppServer(customConfig = null) {
         return sendJson(res, 200, { runs });
       }
 
+      // API 5B: 跨周例会任务看板聚合查询（R11 严格参数校验）
+      if (req.method === 'GET' && pathname === '/api/board') {
+        const parsed = parseBoardQueryFilters(url.searchParams);
+        if (!parsed.ok) {
+          return sendJson(res, 400, { error: 'BAD_REQUEST', message: parsed.error, field: parsed.field });
+        }
+        const board = aggregateBoardData(runStore.listRuns(), parsed.filters);
+        return sendJson(res, 200, board);
+      }
+
+      // API 5C: 跨周看板按当前筛选条件导出 Markdown / CSV（R11 严格参数与格式校验）
+      if (req.method === 'GET' && pathname === '/api/board/export') {
+        const parsed = parseBoardQueryFilters(url.searchParams, { requireFormat: true });
+        if (!parsed.ok) {
+          return sendJson(res, 400, { error: 'BAD_REQUEST', message: parsed.error, field: parsed.field });
+        }
+        const board = aggregateBoardData(runStore.listRuns(), parsed.filters);
+        if (parsed.format === 'csv') {
+          const csv = exportBoardToCsv(board);
+          res.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="lab-minutes-board.csv"',
+            'Content-Length': Buffer.byteLength(csv)
+          });
+          res.end(csv);
+          return;
+        }
+        const md = exportBoardToMarkdown(board, parsed.filters);
+        res.writeHead(200, {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="lab-minutes-board.md"',
+          'Content-Length': Buffer.byteLength(md)
+        });
+        res.end(md);
+        return;
+      }
+
+      // API 5D: 看板内单任务进度流转与快速认领/改派（R10/R12 安全解码、对象校验与保留字拦截）
+      const taskProgressMatch = pathname.match(/^\/api\/runs\/([^/]+)\/tasks\/([^/]+)\/progress$/);
+      if (req.method === 'PATCH' && taskProgressMatch) {
+        const runId = safeDecodePathParam(taskProgressMatch[1], 'runId').trim();
+        const taskId = safeDecodePathParam(taskProgressMatch[2], 'taskId').trim();
+        if (!runId || !taskId) {
+          return sendJson(res, 400, { error: 'BAD_REQUEST', message: 'runId 与 taskId 不能为空' });
+        }
+
+        const body = await readJsonBody(req);
+        if (!isPlainObject(body)) {
+          return sendJson(res, 400, { error: 'BAD_REQUEST', message: '请求体必须为非空 JSON 对象' });
+        }
+
+        const hasProgressField = body.progress !== undefined;
+        const hasOwnerField = body.owner !== undefined;
+        if (!hasProgressField && !hasOwnerField) {
+          return sendJson(res, 400, {
+            error: 'BAD_REQUEST',
+            message: '请提供要更新的 progress 或 owner 字段'
+          });
+        }
+
+        if (hasProgressField && (typeof body.progress !== 'string' || !ALLOWED_PROGRESS.has(body.progress))) {
+          return sendJson(res, 400, {
+            error: 'BAD_REQUEST',
+            message: 'progress 仅允许 todo / in_progress / done',
+            field: 'progress'
+          });
+        }
+
+        if (hasOwnerField) {
+          if (body.owner !== null && typeof body.owner !== 'string') {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: 'owner 必须为字符串或 null',
+              field: 'owner'
+            });
+          }
+          if (typeof body.owner === 'string' && isReservedOwnerName(body.owner)) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `负责人姓名不能使用系统保留标识「${body.owner.trim()}」`,
+              field: 'owner'
+            });
+          }
+        }
+
+        const existingRecord = runStore.getRun(runId);
+        if (!existingRecord) {
+          return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到对应的会议记录' });
+        }
+        if (existingRecord.status !== 'completed') {
+          return sendJson(res, 400, {
+            error: 'BAD_REQUEST',
+            message: '该会议尚未完成拍板归档，请先前往核验工作台完成拍板后再流转进度或认领任务'
+          });
+        }
+
+        const targetExists = (existingRecord.tasks || []).some((t) => String(t.id || '').trim() === taskId);
+        if (!targetExists) {
+          return sendJson(res, 404, { error: 'NOT_FOUND', message: '未在该会议中找到对应的任务项' });
+        }
+
+        const previousUpdatedAt = existingRecord.updatedAt || null;
+        let updatedTaskSnapshot = null;
+        const now = new Date().toISOString();
+        const updatedRecord = runStore.updateRun(runId, (existing) => {
+          const nextTasks = (existing.tasks || []).map((t) => {
+            if (String(t.id || '').trim() !== taskId) return t;
+            const next = { ...t };
+            if (hasProgressField) {
+              next.progress = body.progress;
+              next.progressUpdatedAt = now;
+            }
+            if (hasOwnerField) {
+              const normOwner = typeof body.owner === 'string' && body.owner.trim() ? body.owner.trim() : null;
+              if (normOwner) {
+                next.owner = normOwner;
+                next.ownerUnassignedConfirmed = false;
+                if (Array.isArray(next.conflictTypes)) {
+                  next.conflictTypes = next.conflictTypes.filter((c) => c !== 'owner');
+                }
+                if (next.status === 'needs_owner') {
+                  next.status = 'manual_confirmed';
+                  next.aiProposal = null;
+                }
+              } else {
+                // 在看板内明确退回待认领时，维持已拍板暂不指派状态（避免把已归档会议静默打回异常）
+                next.owner = null;
+                next.ownerUnassignedConfirmed = true;
+              }
+            }
+            updatedTaskSnapshot = next;
+            return next;
+          });
+          return {
+            ...existing,
+            tasks: nextTasks,
+            updatedAt: now
+          };
+        });
+
+        if (!updatedRecord || !updatedTaskSnapshot) {
+          return sendJson(res, 404, { error: 'NOT_FOUND', message: '记录在更新前已被删除' });
+        }
+
+        // R01-R03: 返回 previousUpdatedAt 与完整最新 run，避免多窗口同会议并发改不同任务时版本号错推
+        return sendJson(res, 200, {
+          ok: true,
+          runId,
+          task: updatedTaskSnapshot,
+          run: updatedRecord,
+          previousUpdatedAt,
+          updatedAt: now
+        });
+      }
+
       // API 6: 导出任务清单（Markdown / CSV）
       const exportMatch = pathname.match(/^\/api\/runs\/([^/]+)\/export$/);
       if (req.method === 'GET' && exportMatch) {
-        const runId = decodeURIComponent(exportMatch[1]);
+        const runId = safeDecodePathParam(exportMatch[1], 'id');
         const record = runStore.getRun(runId);
         if (!record) {
           return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到对应的分析记录' });
         }
         const format = (url.searchParams.get('format') || 'md').toLowerCase();
+        if (format !== 'md' && format !== 'csv') {
+          return sendJson(res, 400, { error: 'BAD_REQUEST', message: `不支持的导出格式「${format}」，仅允许 md 或 csv` });
+        }
         if (format === 'csv') {
           const csv = exportRunToCsv(record);
           res.writeHead(200, {
@@ -215,12 +402,15 @@ export function createAppServer(customConfig = null) {
         return;
       }
 
-      // API 7: 人工确认并保存补充/裁决后的任务（R03/R08/R09/CR04/CR08）
+      // API 7: 人工确认并保存补充/裁决后的任务（R01/R03/R08/R09/R10/R12/CR04/CR08）
       const confirmMatch = pathname.match(/^\/api\/runs\/([^/]+)\/confirm$/);
       if (req.method === 'PATCH' && confirmMatch) {
-        const runId = decodeURIComponent(confirmMatch[1]);
-        // CR08: 先读取请求体，再获取最新记录，降低 PATCH 与 DELETE 并发窗口
+        const runId = safeDecodePathParam(confirmMatch[1], 'id');
+        // CR08 & R10: 先读取并校验 JSON 对象体，再获取最新记录
         const body = await readJsonBody(req);
+        if (!isPlainObject(body)) {
+          return sendJson(res, 400, { error: 'BAD_REQUEST', message: '请求体必须为非空 JSON 对象' });
+        }
         if (!Array.isArray(body.tasks)) {
           return sendJson(res, 400, { error: 'BAD_REQUEST', message: 'tasks 必须为数组', field: 'tasks' });
         }
@@ -228,6 +418,20 @@ export function createAppServer(customConfig = null) {
         const existingRecord = runStore.getRun(runId);
         if (!existingRecord) {
           return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到对应的分析记录' });
+        }
+
+        // R01: 乐观并发版本校验，防止工作台旧副本静默覆盖看板刚完成的认领或进度变更
+        if (
+          typeof body.baseUpdatedAt === 'string' &&
+          body.baseUpdatedAt.trim() &&
+          existingRecord.updatedAt &&
+          body.baseUpdatedAt.trim() !== existingRecord.updatedAt
+        ) {
+          return sendJson(res, 409, {
+            error: 'VERSION_CONFLICT',
+            message: '该会议记录已在跨周看板或其他窗口被更新（例如任务已被认领或推进），请刷新最新记录后再保存，以免覆盖最新变更',
+            latestRecord: existingRecord
+          });
         }
 
         const prevMap = new Map(
@@ -324,6 +528,14 @@ export function createAppServer(customConfig = null) {
           }
 
           const normOwner = typeof t.owner === 'string' && t.owner.trim() ? t.owner.trim() : null;
+          if (normOwner && isReservedOwnerName(normOwner)) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行负责人姓名不能使用系统保留标识「${normOwner}」`,
+              rowIndex: idx,
+              field: 'owner'
+            });
+          }
           if (t.ownerUnassignedConfirmed === true && normOwner !== null) {
             return sendJson(res, 400, {
               error: 'BAD_REQUEST',
@@ -440,6 +652,9 @@ export function createAppServer(customConfig = null) {
               remainingConflictTypes.push('dueDate');
             }
 
+            const preservedProgress = normalizeProgress(prevTask?.progress);
+            const preservedProgressUpdatedAt = prevTask?.progressUpdatedAt || null;
+
             if (remainingConflictTypes.length > 0) {
               const reasonParts = [];
               if (remainingConflictTypes.includes('owner')) {
@@ -463,7 +678,9 @@ export function createAppServer(customConfig = null) {
                 conflictTypes: remainingConflictTypes,
                 originalConflictTypes,
                 noDueDateConfirmed,
-                ownerUnassignedConfirmed
+                ownerUnassignedConfirmed,
+                progress: preservedProgress,
+                progressUpdatedAt: preservedProgressUpdatedAt
               };
               return {
                 ...pendingConflictTask,
@@ -490,7 +707,9 @@ export function createAppServer(customConfig = null) {
                 conflictTypes: [],
                 originalConflictTypes,
                 noDueDateConfirmed,
-                ownerUnassignedConfirmed: false
+                ownerUnassignedConfirmed: false,
+                progress: preservedProgress,
+                progressUpdatedAt: preservedProgressUpdatedAt
               };
               return {
                 ...pendingOwnerTask,
@@ -516,6 +735,8 @@ export function createAppServer(customConfig = null) {
               originalConflictTypes,
               noDueDateConfirmed,
               ownerUnassignedConfirmed,
+              progress: preservedProgress,
+              progressUpdatedAt: preservedProgressUpdatedAt,
               aiProposal: null
             };
           });
@@ -566,7 +787,7 @@ export function createAppServer(customConfig = null) {
       // API 8: 查询或删除单条记录
       const runDetailMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
       if (runDetailMatch) {
-        const runId = decodeURIComponent(runDetailMatch[1]);
+        const runId = safeDecodePathParam(runDetailMatch[1], 'id');
         if (req.method === 'GET') {
           const record = runStore.getRun(runId);
           if (!record) {

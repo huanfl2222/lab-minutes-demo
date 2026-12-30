@@ -1,12 +1,12 @@
 {
   "name": "lab-minutes-demo",
-  "version": "0.3.0",
+  "version": "0.7.0",
   "description": "AI 原生 Web 全栈开发课程设计 Demo：高校课题组会议纪要任务提取与核验系统（集成 Qwen3-8B 本地大模型）",
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
     "start:local": "node src/server.js --with-local-llm",
-    "test": "node --test tests/workflow.test.js tests/system.test.js tests/codex-regression.test.js",
+    "test": "node --test tests/workflow.test.js tests/system.test.js tests/codex-regression.test.js tests/board.test.js",
     "test:local-llm": "node scripts/run-system-test.js"
   },
   "engines": {

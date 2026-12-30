@@ -8,7 +8,9 @@ import {
   resolveEffectiveEngineInfo,
   createAsyncGuard,
   applyAiProposalToTask,
-  applyAllAiProposals
+  applyAllAiProposals,
+  createBoardControllerState,
+  mergeBoardTaskIntoRun
 } from './uiState.js';
 
 const PRESETS = [
@@ -198,8 +200,56 @@ const el = {
   guardDialogTitle: document.getElementById('guardDialogTitle'),
   guardDialogBody: document.getElementById('guardDialogBody'),
   guardDialogActions: document.getElementById('guardDialogActions'),
-  toast: document.getElementById('toast')
+  toast: document.getElementById('toast'),
+  boardNavBadge: document.getElementById('boardNavBadge'),
+  boardPendingNotice: document.getElementById('boardPendingNotice'),
+  boardPendingText: document.getElementById('boardPendingText'),
+  boardIncludePending: document.getElementById('boardIncludePending'),
+  boardGoWorkbenchBtn: document.getElementById('boardGoWorkbenchBtn'),
+  boardCopyMdBtn: document.getElementById('boardCopyMdBtn'),
+  boardDownloadCsvLink: document.getElementById('boardDownloadCsvLink'),
+  boardRefreshBtn: document.getElementById('boardRefreshBtn'),
+  boardKpiGrid: document.getElementById('boardKpiGrid'),
+  boardActiveOwnerHint: document.getElementById('boardActiveOwnerHint'),
+  boardWorkloadGrid: document.getElementById('boardWorkloadGrid'),
+  boardViewKanbanBtn: document.getElementById('boardViewKanbanBtn'),
+  boardViewListBtn: document.getElementById('boardViewListBtn'),
+  boardMeetingFilter: document.getElementById('boardMeetingFilter'),
+  boardSearchInput: document.getElementById('boardSearchInput'),
+  boardOpenOnly: document.getElementById('boardOpenOnly'),
+  boardSyncBadge: document.getElementById('boardSyncBadge'),
+  boardResetFiltersBtn: document.getElementById('boardResetFiltersBtn'),
+  boardLiveAnnouncer: document.getElementById('boardLiveAnnouncer'),
+  boardError: document.getElementById('boardError'),
+  boardEmptyState: document.getElementById('boardEmptyState'),
+  boardEmptyTitle: document.getElementById('boardEmptyTitle'),
+  boardEmptyDesc: document.getElementById('boardEmptyDesc'),
+  boardEmptyActionBtn: document.getElementById('boardEmptyActionBtn'),
+  boardKanbanView: document.getElementById('boardKanbanView'),
+  kanbanCountTodo: document.getElementById('kanbanCountTodo'),
+  kanbanCountProgress: document.getElementById('kanbanCountProgress'),
+  kanbanCountDone: document.getElementById('kanbanCountDone'),
+  kanbanColTodo: document.getElementById('kanbanColTodo'),
+  kanbanColProgress: document.getElementById('kanbanColProgress'),
+  kanbanColDone: document.getElementById('kanbanColDone'),
+  boardListView: document.getElementById('boardListView'),
+  boardListBody: document.getElementById('boardListBody'),
+  boardTasksPanel: document.querySelector('.board-tasks-panel'),
+  claimDialog: document.getElementById('claimDialog'),
+  claimDialogForm: document.getElementById('claimDialogForm'),
+  claimDialogTaskTitle: document.getElementById('claimDialogTaskTitle'),
+  claimDialogChipsWrap: document.getElementById('claimDialogChipsWrap'),
+  claimDialogChips: document.getElementById('claimDialogChips'),
+  claimDialogInput: document.getElementById('claimDialogInput'),
+  claimDialogError: document.getElementById('claimDialogError'),
+  claimDialogCancelBtn: document.getElementById('claimDialogCancelBtn'),
+  claimDialogSubmitBtn: document.getElementById('claimDialogSubmitBtn')
 };
+
+const boardCtrl = createBoardControllerState();
+let boardSearchTimer = null;
+let latestBoardData = null;
+let activeClaimContext = null;
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -292,11 +342,20 @@ async function confirmLeaveUnsaved(actionDesc) {
   return false;
 }
 
+function switchTab(target, { cancelPendingNav = true } = {}) {
+  if (cancelPendingNav) {
+    boardCtrl.cancelNav();
+  }
+  document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === target));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
+  if (target === 'board') {
+    loadBoard();
+  }
+}
+
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
-    const target = btn.dataset.tab;
-    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
+    switchTab(btn.dataset.tab);
   });
 });
 
@@ -566,6 +625,7 @@ async function loadHistory() {
           }
           showToast('已删除历史记录');
           loadHistory();
+          loadBoard();
         }
       });
     });
@@ -1636,6 +1696,7 @@ el.analyzeForm.addEventListener('submit', async (e) => {
     }
 
     await loadHistory();
+    loadBoard();
 
     // R05: 若等待期间用户已切换或编辑了其他记录，不强制覆盖其工作区，改为弹出非侵入式查看提示
     if (asyncGuard.shouldAutoRenderAnalyzeResult(analyzeToken)) {
@@ -1718,13 +1779,35 @@ async function performSaveConfirmation() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         tasks,
-        reviewerNote: el.reviewerNote.value.trim()
+        reviewerNote: el.reviewerNote.value.trim(),
+        baseUpdatedAt: currentRun.updatedAt || null
       })
     });
     const updated = await res.json();
 
     // CR02: 过期或已切换/已新编辑的响应不得覆盖状态、不得清除脏状态，也不得放行“保存并继续”
     if (!asyncGuard.canApplySaveResult(saveToken)) {
+      return false;
+    }
+
+    // R01: 检测到看板或其他窗口更新了此记录（如负责人已被认领），弹出冲突处理框避免静默覆盖
+    if (res.status === 409 && updated?.error === 'VERSION_CONFLICT') {
+      el.confirmWarning.textContent = `版本冲突：${updated.message}`;
+      el.confirmWarning.hidden = false;
+      const choice = await openGuardDialog({
+        title: '检测到记录已被跨周看板更新',
+        body: `${updated.message}。点击「加载最新记录」可查看最新认领/进度状态；若需保留当前手改内容，请选「留在此页核对」。`,
+        buttons: [
+          { label: '加载最新记录', value: 'reload', className: 'btn-primary' },
+          { label: '留在此页核对', value: 'stay', className: 'btn-ghost' }
+        ]
+      });
+      if (choice === 'reload' && updated.latestRecord) {
+        renderRunResult(updated.latestRecord);
+        await loadHistory();
+        loadBoard();
+        showToast('已刷新至最新会议记录');
+      }
       return false;
     }
 
@@ -1763,6 +1846,7 @@ async function performSaveConfirmation() {
       showToast('已保存编辑，仍有未裁决冲突或缺失负责人');
     }
     await loadHistory();
+    loadBoard();
     return true;
   } catch (err) {
     if (asyncGuard.canApplySaveResult(saveToken)) {
@@ -1776,6 +1860,849 @@ async function performSaveConfirmation() {
   }
 }
 
+// =========================================================================
+// v0.7.0: 跨周例会任务看板与成员负载控制器
+// =========================================================================
+
+const BOARD_LOAD_LABELS = {
+  high: '负载偏高',
+  normal: '负载适中',
+  light: '负载较轻',
+  idle: '已清空'
+};
+
+const BOARD_PROGRESS_LABELS = {
+  todo: '待办',
+  in_progress: '进行中',
+  done: '已完成'
+};
+
+const BOARD_PROGRESS_TAG_CLASS = {
+  todo: 'tag-needs_owner',
+  in_progress: 'tag-retrying',
+  done: 'tag-verified'
+};
+
+const RESERVED_OWNER_INPUTS = new Set(['__unassigned__', '__custom__']);
+
+function buildBoardQueryParams(filtersObj) {
+  const f = filtersObj || boardCtrl.getCommittedFilters();
+  const params = new URLSearchParams();
+  if (f.owner) params.set('owner', f.owner);
+  if (f.priority) params.set('priority', f.priority);
+  if (f.progress) params.set('progress', f.progress);
+  if (f.runId) params.set('runId', f.runId);
+  if (f.q) params.set('q', f.q);
+  if (f.includePending) params.set('includePending', 'true');
+  return params;
+}
+
+function hasActiveBoardFilters(filtersObj) {
+  const f = filtersObj || boardCtrl.getCommittedFilters();
+  return Boolean(f.owner || f.priority || f.progress || f.runId || f.q);
+}
+
+function formatShortDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+function announceBoardStatus(msg) {
+  if (!el.boardLiveAnnouncer) return;
+  el.boardLiveAnnouncer.textContent = '';
+  requestAnimationFrame(() => {
+    if (el.boardLiveAnnouncer) el.boardLiveAnnouncer.textContent = msg;
+  });
+}
+
+function getBoardCopyLabel(filtersObj) {
+  const f = filtersObj || boardCtrl.getCommittedFilters();
+  if (f.owner === '__unassigned__') return '待认领任务清单';
+  if (f.owner) return `@${f.owner} 提醒清单`;
+  return '跨周行动项清单';
+}
+
+// R04 & R16: 工具栏、aria-pressed、导出链接与加载/过期状态严格同步
+function syncBoardToolbarControls() {
+  const pending = boardCtrl.getPendingFilters();
+  const committed = boardCtrl.getCommittedFilters();
+  const viewMode = boardCtrl.getViewMode();
+  const loading = boardCtrl.isLoading();
+  const stale = boardCtrl.isStale();
+
+  el.boardViewKanbanBtn.classList.toggle('active', viewMode === 'kanban');
+  el.boardViewKanbanBtn.setAttribute('aria-pressed', String(viewMode === 'kanban'));
+  el.boardViewListBtn.classList.toggle('active', viewMode === 'list');
+  el.boardViewListBtn.setAttribute('aria-pressed', String(viewMode === 'list'));
+
+  document.querySelectorAll('.js-board-prio').forEach((btn) => {
+    const isAct = (btn.dataset.prio || '') === pending.priority;
+    btn.classList.toggle('active', isAct);
+    btn.setAttribute('aria-pressed', String(isAct));
+  });
+
+  el.boardOpenOnly.checked = pending.progress === 'open';
+  el.boardIncludePending.checked = pending.includePending;
+  el.boardResetFiltersBtn.hidden = !hasActiveBoardFilters(pending);
+
+  if (el.boardSyncBadge) {
+    el.boardSyncBadge.hidden = !loading && !stale;
+    el.boardSyncBadge.textContent = loading ? '同步筛选中...' : '筛选未同步（显示上次结果）';
+  }
+  if (el.boardTasksPanel) {
+    el.boardTasksPanel.classList.toggle('is-board-stale', loading || stale);
+    el.boardTasksPanel.setAttribute('aria-busy', String(loading));
+  }
+
+  // R04: CSV 链接与复制按钮严格绑定已提交的 committed 快照，加载/过期期间暂停导出避免口径错位
+  const csvParams = buildBoardQueryParams(committed);
+  csvParams.set('format', 'csv');
+  el.boardDownloadCsvLink.href = `/api/board/export?${csvParams.toString()}`;
+  el.boardCopyMdBtn.disabled = loading || stale;
+  el.boardDownloadCsvLink.setAttribute('aria-disabled', String(loading || stale));
+
+  if (committed.owner === '__unassigned__') {
+    el.boardActiveOwnerHint.textContent = '当前筛选：待认领任务（再次点击卡片可取消）';
+    el.boardCopyMdBtn.textContent = '复制待认领提醒清单';
+  } else if (committed.owner) {
+    el.boardActiveOwnerHint.textContent = `当前筛选：@${committed.owner}（再次点击卡片可取消）`;
+    el.boardCopyMdBtn.textContent = `复制 @${committed.owner} 提醒清单`;
+  } else {
+    el.boardActiveOwnerHint.textContent = '当前查看：全部成员';
+    el.boardCopyMdBtn.textContent = '复制当前提醒清单';
+  }
+}
+
+el.boardDownloadCsvLink.addEventListener('click', (e) => {
+  if (boardCtrl.isLoading() || boardCtrl.isStale()) {
+    e.preventDefault();
+    showToast('筛选结果正在同步，请稍候再导出');
+  }
+});
+
+// R15: 跨视图溯源包含完整异常捕获、重试提示与导航意图版本守卫
+async function openRunInWorkbenchAndHighlight(runId, evidence, runTitle) {
+  if (!runId) return;
+  const navSeq = boardCtrl.beginNav();
+  try {
+    if (!currentRun || currentRun.id !== runId) {
+      const ok = await confirmLeaveUnsaved(
+        `跳转到会议「${runTitle || runId}」${evidence ? '溯源原句' : '查看详情'}`
+      );
+      if (!ok || !boardCtrl.isNavCurrent(navSeq)) return;
+
+      const token = asyncGuard.beginHistoryLoad();
+      const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
+      if (!boardCtrl.isNavCurrent(navSeq) || !asyncGuard.canApplyHistoryLoad(token)) return;
+      if (!resp.ok) {
+        throw new Error(`无法加载该来源会议记录（HTTP ${resp.status}）`);
+      }
+      const record = await resp.json();
+      if (!boardCtrl.isNavCurrent(navSeq) || !asyncGuard.canApplyHistoryLoad(token)) return;
+      renderRunResult(record);
+      loadHistory();
+    }
+    if (!boardCtrl.isNavCurrent(navSeq)) return;
+    switchTab('workbench', { cancelPendingNav: false });
+    if (evidence && currentRun) {
+      renderSourceWithHighlight(currentRun.rawText, [evidence], { focusCycleKey: `board:${runId}:${evidence}` });
+      showToast('已跳转到原会议纪要并高亮对应原句');
+    } else {
+      showToast('已跳转到来源会议纪要');
+    }
+  } catch (err) {
+    if (!boardCtrl.isNavCurrent(navSeq)) return;
+    el.boardError.textContent = `溯源跳转失败：${err.message}，请稍后重试`;
+    el.boardError.hidden = false;
+    showToast(`溯源跳转失败：${err.message}`);
+  }
+}
+
+// R16: 仅在当前可见的看板区域查找目标焦点节点，避免命中隐藏视图中的同名 data-focus-key
+function findVisibleBoardControlByKey(focusKey) {
+  if (!focusKey) return null;
+  const selector = `[data-focus-key="${CSS.escape(focusKey)}"]`;
+  const activeTaskView = boardCtrl.getViewMode() === 'kanban' ? el.boardKanbanView : el.boardListView;
+  const scopes = [activeTaskView, el.boardWorkloadGrid, el.boardTasksPanel].filter(Boolean);
+  for (const scope of scopes) {
+    if (scope.hidden) continue;
+    const hit = scope.querySelector(selector);
+    if (hit && !hit.disabled && !hit.closest('[hidden]')) {
+      return hit;
+    }
+  }
+  return null;
+}
+
+// R05: 统一 <dialog id="claimDialog"> 替代 window.prompt，支持候选成员点选、自定义输入、Enter/Esc 与会话隔离
+function closeClaimDialog({ restoreFocus = true, invalidateSession = true } = {}) {
+  const ctx = activeClaimContext;
+  activeClaimContext = null;
+  if (invalidateSession) {
+    boardCtrl.cancelClaimSession();
+  }
+  if (el.claimDialog?.open) {
+    el.claimDialog.close();
+  }
+  if (restoreFocus && ctx) {
+    const restored = findVisibleBoardControlByKey(ctx.focusKey);
+    if (restored) {
+      restored.focus();
+    } else if (ctx.triggerEl && document.contains(ctx.triggerEl) && !ctx.triggerEl.closest('[hidden]') && !ctx.triggerEl.disabled) {
+      ctx.triggerEl.focus();
+    }
+  }
+}
+
+function openClaimDialog({ runId, taskId, taskTitle, knownMemberNames, triggerEl }) {
+  if (!el.claimDialog || typeof el.claimDialog.showModal !== 'function') return;
+  if (boardCtrl.isTaskLocked(runId, taskId)) return;
+
+  const sessionSeq = boardCtrl.beginClaimSession();
+  activeClaimContext = {
+    sessionSeq,
+    runId,
+    taskId,
+    taskTitle,
+    triggerEl,
+    focusKey: triggerEl?.dataset?.focusKey || `claim:${runId}:${taskId}`
+  };
+
+  el.claimDialogTaskTitle.textContent = `任务：${taskTitle}`;
+  el.claimDialogInput.value = '';
+  el.claimDialogError.hidden = true;
+  el.claimDialogSubmitBtn.disabled = false;
+  el.claimDialogSubmitBtn.textContent = '确认指派';
+
+  if (knownMemberNames.length > 0) {
+    el.claimDialogChipsWrap.hidden = false;
+    el.claimDialogChips.innerHTML = knownMemberNames
+      .map(
+        (name) =>
+          `<button type="button" class="decision-chip js-claim-chip" data-name="${escapeHtml(name)}">${escapeHtml(name)}</button>`
+      )
+      .join('');
+    el.claimDialogChips.querySelectorAll('.js-claim-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        el.claimDialogInput.value = chip.dataset.name || '';
+        el.claimDialogError.hidden = true;
+        el.claimDialogChips.querySelectorAll('.js-claim-chip').forEach((c) => {
+          c.classList.toggle('chip-active', c === chip);
+        });
+      });
+    });
+  } else {
+    el.claimDialogChipsWrap.hidden = true;
+    el.claimDialogChips.innerHTML = '';
+  }
+
+  el.claimDialog.showModal();
+  el.claimDialogInput.focus();
+}
+
+el.claimDialogCancelBtn?.addEventListener('click', () => closeClaimDialog({ restoreFocus: true }));
+el.claimDialog?.addEventListener('cancel', (e) => {
+  e.preventDefault();
+  closeClaimDialog({ restoreFocus: true });
+});
+
+el.claimDialogForm?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!activeClaimContext) return;
+  const name = el.claimDialogInput.value.trim();
+  if (!name) {
+    el.claimDialogError.textContent = '请先点选课题组成员或输入负责人姓名。';
+    el.claimDialogError.hidden = false;
+    el.claimDialogInput.focus();
+    return;
+  }
+  if (RESERVED_OWNER_INPUTS.has(name)) {
+    el.claimDialogError.textContent = `负责人姓名不能使用系统保留标识「${name}」。`;
+    el.claimDialogError.hidden = false;
+    el.claimDialogInput.focus();
+    return;
+  }
+
+  const { runId, taskId, sessionSeq } = activeClaimContext;
+  el.claimDialogSubmitBtn.disabled = true;
+  el.claimDialogSubmitBtn.textContent = '指派中...';
+  el.claimDialogError.hidden = true;
+
+  const result = await updateBoardTask(runId, taskId, { owner: name });
+  // R05: 若用户在等待期间已取消并打开了其他任务的弹窗，绝不关闭新弹窗或写入旧错误
+  if (!boardCtrl.isClaimSessionCurrent(sessionSeq)) {
+    return;
+  }
+  if (result.ok) {
+    closeClaimDialog({ restoreFocus: false, invalidateSession: false });
+  } else {
+    el.claimDialogError.textContent = result.error || '指派失败，请重试';
+    el.claimDialogError.hidden = false;
+    el.claimDialogSubmitBtn.disabled = false;
+    el.claimDialogSubmitBtn.textContent = '确认指派';
+  }
+});
+
+// R02/R03/R09: 复合键去重锁 + 分离写入与刷新错误 + 安全原地合并工作台任务
+async function updateBoardTask(runId, taskId, payload) {
+  if (!boardCtrl.tryLockTask(runId, taskId)) {
+    return { ok: false, error: '该任务正在保存中，请勿重复操作' };
+  }
+  el.boardError.hidden = true;
+  if (latestBoardData) {
+    renderBoard(latestBoardData, { preserveFocus: true, skipReconcile: true });
+  }
+
+  let savedData = null;
+  try {
+    const res = await fetch(
+      `/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/progress`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }
+    );
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.message || '更新任务状态失败');
+    }
+    savedData = data;
+  } catch (err) {
+    boardCtrl.unlockTask(runId, taskId);
+    if (latestBoardData) {
+      renderBoard(latestBoardData, { preserveFocus: true, skipReconcile: true });
+    }
+    el.boardError.textContent = `操作失败：${err.message}`;
+    el.boardError.hidden = false;
+    showToast(`操作失败：${err.message}`);
+    return { ok: false, error: err.message };
+  }
+
+  // R01/R03: 写入成功后使用完整最新 run 同步工作台（若无脏编辑），避免多窗口同会议改不同任务导致版本错推
+  if (currentRun && currentRun.id === runId && !hasUnsavedChanges && (savedData?.run || savedData?.task)) {
+    currentRun = mergeBoardTaskIntoRun(currentRun, savedData.task, savedData.updatedAt, {
+      previousUpdatedAt: savedData.previousUpdatedAt || null,
+      fullRun: savedData.run || null
+    });
+    renderTaskRows(currentRun.tasks || [], currentRun.rawText);
+  }
+
+  if (payload.progress === 'done') {
+    showToast('✅ 任务已标记为闭环完成');
+    announceBoardStatus('任务已标记为闭环完成');
+  } else if (payload.progress === 'in_progress') {
+    showToast('⚡ 任务已移至「进行中」');
+    announceBoardStatus('任务已移至进行中');
+  } else if (payload.progress === 'todo') {
+    showToast('📌 任务已移回「待办」');
+    announceBoardStatus('任务已移回待办');
+  } else if (payload.owner) {
+    showToast(`已指派给 @${payload.owner}`);
+    announceBoardStatus(`任务已指派给 ${payload.owner}`);
+  }
+
+  boardCtrl.unlockTask(runId, taskId);
+  // R09: 明确区分 ok / superseded / error，仅当当前有效请求失败时提示刷新异常
+  const refreshStatus = await loadBoard();
+  if (refreshStatus === 'error') {
+    el.boardError.textContent = '⚠️ 变更已保存成功，但看板刷新失败，请点击右上角「刷新」同步最新视图。';
+    el.boardError.hidden = false;
+  }
+  return { ok: true, data: savedData };
+}
+
+function renderBoardOwnerControl(task, knownMemberNames, locked) {
+  const isDraft = task.isDraft || task.runStatus !== 'completed';
+  if (task.owner) {
+    return `<span class="readonly-pill pill-owner">@${escapeHtml(task.owner)}</span>`;
+  }
+  if (isDraft) {
+    return `<span class="readonly-pill pill-muted">待拍板归属</span>`;
+  }
+  const focusKey = `claim:${task.runId}:${task.taskId}`;
+  return `
+    <button
+      type="button"
+      class="board-claim-btn js-board-claim-open"
+      data-focus-key="${escapeHtml(focusKey)}"
+      data-run-id="${escapeHtml(task.runId)}"
+      data-task-id="${escapeHtml(task.taskId)}"
+      data-task-title="${escapeHtml(task.title)}"
+      ${locked ? 'disabled' : ''}
+    >待认领 · 点此指派</button>
+  `;
+}
+
+function renderBoardOriginButton(task) {
+  const hasEvidence = Boolean(task.evidence && task.evidence.trim());
+  const label = hasEvidence ? '溯源原句 ↗' : '查看来源会议 ↗';
+  const titleAttr = hasEvidence ? '跳转到原会议并高亮原句' : '人工新增任务未绑定原句，点击查看所属会议';
+  return `<button type="button" class="locate-btn js-board-locate" data-focus-key="locate:${escapeHtml(task.runId)}:${escapeHtml(task.taskId)}" data-run-id="${escapeHtml(task.runId)}" data-run-title="${escapeHtml(task.runTitle)}" data-ev="${escapeHtml(task.evidence || '')}" title="${titleAttr}">${label}</button>`;
+}
+
+function renderBoardProgressButtons(task, locked) {
+  const isDraft = task.isDraft || task.runStatus !== 'completed';
+  if (isDraft) {
+    return `
+      <button type="button" class="btn btn-sm btn-accent js-board-locate" data-focus-key="draft:${escapeHtml(task.runId)}:${escapeHtml(task.taskId)}" data-run-id="${escapeHtml(task.runId)}" data-run-title="${escapeHtml(task.runTitle)}" data-ev="${escapeHtml(task.evidence || '')}">去工作台拍板 ↗</button>
+    `;
+  }
+  const attrs = `data-run-id="${escapeHtml(task.runId)}" data-task-id="${escapeHtml(task.taskId)}" ${locked ? 'disabled' : ''}`;
+  const fkBase = `prog:${escapeHtml(task.runId)}:${escapeHtml(task.taskId)}`;
+  if (task.progress === 'done') {
+    return `<button type="button" class="btn btn-sm btn-ghost js-board-prog" data-focus-key="${fkBase}:todo" ${attrs} data-progress="todo">↺ 重新打开</button>`;
+  }
+  if (task.progress === 'in_progress') {
+    return `
+      <button type="button" class="btn btn-sm btn-primary js-board-prog" data-focus-key="${fkBase}:done" ${attrs} data-progress="done">✓ 标记完成</button>
+      <button type="button" class="btn btn-sm btn-ghost js-board-prog" data-focus-key="${fkBase}:todo" ${attrs} data-progress="todo">退回待办</button>
+    `;
+  }
+  return `
+    <button type="button" class="btn btn-sm btn-ghost js-board-prog" data-focus-key="${fkBase}:in_progress" ${attrs} data-progress="in_progress">开始处理</button>
+    <button type="button" class="btn btn-sm btn-primary js-board-prog" data-focus-key="${fkBase}:done" ${attrs} data-progress="done">✓ 标记完成</button>
+  `;
+}
+
+function renderBoardCard(task, knownMemberNames) {
+  const isDone = task.progress === 'done';
+  const isDraft = task.isDraft || task.runStatus !== 'completed';
+  const locked = boardCtrl.isTaskLocked(task.runId, task.taskId);
+  const dueText = task.dueDate
+    ? task.dueDate
+    : task.noDueDateConfirmed
+      ? '暂不设截止日'
+      : '未设截止日';
+  const dateTag = formatShortDate(task.runCreatedAt);
+
+  return `
+    <article
+      class="board-card ${isDone ? 'is-done' : ''} ${isDraft ? 'is-draft' : ''} ${locked ? 'is-updating' : ''}"
+      data-card-key="${escapeHtml(task.runId)}::${escapeHtml(task.taskId)}"
+      aria-busy="${locked ? 'true' : 'false'}"
+    >
+      <div class="board-card-top">
+        <span class="prio-badge prio-${escapeHtml(task.priority)}">${escapeHtml(task.priority)}</span>
+        ${renderBoardOwnerControl(task, knownMemberNames, locked)}
+        <span class="readonly-pill ${task.dueDate ? '' : 'pill-muted'}">${escapeHtml(dueText)}</span>
+        ${isDraft ? '<span class="tag tag-needs_review">待拍板草稿</span>' : ''}
+      </div>
+      <div class="board-card-title">${escapeHtml(task.title)}</div>
+      <div class="board-card-origin">
+        <span>📅 ${escapeHtml(task.runTitle)}${dateTag ? ` · ${dateTag}` : ''}</span>
+        ${renderBoardOriginButton(task)}
+      </div>
+      <div class="board-card-actions">
+        <div class="board-card-btn-group">
+          ${renderBoardProgressButtons(task, locked)}
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function bindBoardItemEvents(rootEl, knownMemberNames) {
+  rootEl.querySelectorAll('.js-board-prog').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      updateBoardTask(btn.dataset.runId, btn.dataset.taskId, { progress: btn.dataset.progress });
+    });
+  });
+
+  rootEl.querySelectorAll('.js-board-claim-open').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      openClaimDialog({
+        runId: btn.dataset.runId,
+        taskId: btn.dataset.taskId,
+        taskTitle: btn.dataset.taskTitle || '',
+        knownMemberNames,
+        triggerEl: btn
+      });
+    });
+  });
+
+  rootEl.querySelectorAll('.js-board-locate').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      openRunInWorkbenchAndHighlight(btn.dataset.runId, btn.dataset.ev, btn.dataset.runTitle);
+    });
+  });
+}
+
+function renderBoard(board, { preserveFocus = true, skipReconcile = false } = {}) {
+  // R13: 若当前选中的会议或成员已不存在（被删除或关闭草稿预览），自动清空并重新拉取
+  if (!skipReconcile && boardCtrl.reconcileAgainstBoard(board)) {
+    loadBoard();
+    return;
+  }
+
+  // R16: 记录重绘前的稳定焦点标识，渲染完成后平滑恢复焦点
+  const activeEl = preserveFocus ? document.activeElement : null;
+  const activeFocusKey = activeEl?.dataset?.focusKey || '';
+
+  latestBoardData = board;
+  const s = board.summary || {};
+  const committed = boardCtrl.getCommittedFilters();
+  const viewMode = boardCtrl.getViewMode();
+
+  if (s.openCount > 0) {
+    el.boardNavBadge.textContent = String(s.openCount);
+    el.boardNavBadge.hidden = false;
+  } else {
+    el.boardNavBadge.hidden = true;
+  }
+
+  if (s.pendingReviewRunCount > 0) {
+    el.boardPendingText.textContent = `另有 ${s.pendingReviewRunCount} 场例会尚在「待拍板」状态（含 ${s.pendingReviewTaskCount} 项任务），完成拍板后将自动进入正式跨周看板。`;
+    el.boardPendingNotice.hidden = false;
+  } else {
+    el.boardPendingNotice.hidden = true;
+  }
+
+  const pct = `${Math.round((s.completionRate || 0) * 100)}%`;
+  const meetingScopeText =
+    s.draftMeetingCount > 0
+      ? `已归档 ${s.archivedMeetingCount || 0} 场 + 草稿预览 ${s.draftMeetingCount} 场`
+      : `跨 ${s.archivedMeetingCount ?? s.meetingCount ?? 0} 场已归档例会`;
+
+  el.boardKpiGrid.innerHTML = `
+    <div class="metric-card">
+      <div class="metric-label">待闭环行动项${s.draftMeetingCount > 0 ? '（含草稿预览）' : ''}</div>
+      <div class="metric-value">${s.openCount || 0}</div>
+      <div class="metric-sub">待办 ${s.todoCount || 0} ｜ 进行中 ${s.inProgressCount || 0}</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">未闭环 P0 紧急</div>
+      <div class="metric-value" style="color:${(s.p0OpenCount || 0) > 0 ? 'var(--danger)' : 'var(--primary-dark)'};">${s.p0OpenCount || 0}</div>
+      <div class="metric-sub">${meetingScopeText}</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">待认领任务</div>
+      <div class="metric-value" style="color:${(s.unassignedOpenCount || 0) > 0 ? '#b45309' : 'var(--primary-dark)'};">${s.unassignedOpenCount || 0}</div>
+      <div class="metric-sub">可在卡片上点击一键指派</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-label">已闭环完成率</div>
+      <div class="metric-value">${pct}</div>
+      <div class="metric-sub">已完成 ${s.doneCount || 0} / 总计 ${s.totalTasks || 0} 项</div>
+    </div>
+  `;
+
+  // R06 & R16: 使用后端严格互斥分类（p0Open / nonP0InProgress / nonP0Todo / done）渲染负载条并维护 aria-pressed
+  const members = board.members || [];
+  const allActive = !committed.owner;
+  const totalP0Open = s.p0OpenCount || 0;
+  const totalDone = s.doneCount || 0;
+  const totalNonP0Open = Math.max(0, (s.openCount || 0) - totalP0Open);
+  const totalNonP0Prog = members.reduce((sum, m) => sum + (m.nonP0InProgress || 0), 0);
+  const totalNonP0Todo = Math.max(0, totalNonP0Open - totalNonP0Prog);
+
+  const memberCardsHtml = [
+    `
+      <button type="button" class="workload-card ${allActive ? 'active' : ''}" data-owner="" data-focus-key="member:__all__" aria-pressed="${allActive ? 'true' : 'false'}">
+        <div class="workload-card-top">
+          <span class="workload-name">全部成员</span>
+          <span class="load-pill load-light">${s.totalTasks || 0} 项</span>
+        </div>
+        <div class="workload-bar" title="红:P0待闭环 蓝:非P0进行中 橙:非P0待办 绿:已完成">
+          ${s.totalTasks > 0 ? `<span class="wb-seg-p0" style="width:${(totalP0Open / s.totalTasks) * 100}%"></span><span class="wb-seg-progress" style="width:${(totalNonP0Prog / s.totalTasks) * 100}%"></span><span class="wb-seg-open" style="width:${(totalNonP0Todo / s.totalTasks) * 100}%"></span><span class="wb-seg-done" style="width:${(totalDone / s.totalTasks) * 100}%"></span>` : ''}
+        </div>
+        <div class="workload-meta">
+          <span>待闭环 ${s.openCount || 0}</span>
+          <span>已完 ${s.doneCount || 0}</span>
+        </div>
+      </button>
+    `,
+    ...members.map((m) => {
+      const isActive = committed.owner === m.key;
+      const denom = Math.max(1, m.total);
+      const p0Pct = ((m.p0Open || 0) / denom) * 100;
+      const progPct = ((m.nonP0InProgress || 0) / denom) * 100;
+      const todoPct = ((m.nonP0Todo || 0) / denom) * 100;
+      const donePct = ((m.done || 0) / denom) * 100;
+      return `
+        <button type="button" class="workload-card ${isActive ? 'active' : ''}" data-owner="${escapeHtml(m.key)}" data-focus-key="member:${escapeHtml(m.key)}" aria-pressed="${isActive ? 'true' : 'false'}">
+          <div class="workload-card-top">
+            <span class="workload-name">${m.isUnassigned ? '🟡 待认领' : escapeHtml(m.name)}</span>
+            <span class="load-pill load-${escapeHtml(m.loadLevel)}">${escapeHtml(BOARD_LOAD_LABELS[m.loadLevel] || m.loadLevel)}</span>
+          </div>
+          <div class="workload-bar" title="红:P0待闭环(${m.p0Open || 0}) 蓝:非P0进行中(${m.nonP0InProgress || 0}) 橙:非P0待办(${m.nonP0Todo || 0}) 绿:已完成(${m.done || 0})">
+            ${p0Pct > 0 ? `<span class="wb-seg-p0" style="width:${p0Pct}%"></span>` : ''}
+            ${progPct > 0 ? `<span class="wb-seg-progress" style="width:${progPct}%"></span>` : ''}
+            ${todoPct > 0 ? `<span class="wb-seg-open" style="width:${todoPct}%"></span>` : ''}
+            ${donePct > 0 ? `<span class="wb-seg-done" style="width:${donePct}%"></span>` : ''}
+          </div>
+          <div class="workload-meta">
+            <span>待闭环 ${m.open}${m.p0Open > 0 ? ` (P0:${m.p0Open})` : ''}</span>
+            <span>已完 ${m.done}/${m.total}</span>
+          </div>
+        </button>
+      `;
+    })
+  ].join('');
+  el.boardWorkloadGrid.innerHTML = memberCardsHtml;
+
+  el.boardWorkloadGrid.querySelectorAll('.workload-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      const targetOwner = card.dataset.owner || '';
+      const curOwner = boardCtrl.getPendingFilters().owner;
+      boardCtrl.updateFilter({ owner: curOwner === targetOwner ? '' : targetOwner });
+      syncBoardToolbarControls();
+      loadBoard();
+    });
+  });
+
+  const prevMeetingVal = boardCtrl.getPendingFilters().runId;
+  const allMeetingLabel =
+    s.draftMeetingCount > 0
+      ? `全部例会（已归档 ${s.archivedMeetingCount || 0} + 草稿 ${s.draftMeetingCount}）`
+      : `全部已归档例会（${(board.meetings || []).length} 场）`;
+
+  el.boardMeetingFilter.innerHTML = [
+    `<option value="">${allMeetingLabel}</option>`,
+    ...(board.meetings || []).map(
+      (mt) =>
+        `<option value="${escapeHtml(mt.id)}" ${prevMeetingVal === mt.id ? 'selected' : ''}>${mt.isDraft ? '[草稿] ' : ''}${escapeHtml(mt.title)}（未闭环 ${mt.openCount}/${mt.taskCount}）</option>`
+    )
+  ].join('');
+
+  syncBoardToolbarControls();
+
+  const tasks = board.tasks || [];
+  const knownMemberNames = members.filter((m) => !m.isUnassigned).map((m) => m.name);
+
+  if (tasks.length === 0) {
+    el.boardKanbanView.hidden = true;
+    el.boardListView.hidden = true;
+    el.boardEmptyState.hidden = false;
+    if (hasActiveBoardFilters(committed)) {
+      el.boardEmptyTitle.textContent = '当前筛选条件下没有匹配的任务';
+      el.boardEmptyDesc.textContent = '可以点击「重置筛选」或切换其他成员卡片查看全部跨周行动项。';
+      el.boardEmptyActionBtn.textContent = '重置筛选条件';
+      el.boardEmptyActionBtn.dataset.mode = 'reset';
+    } else {
+      el.boardEmptyTitle.textContent = '暂无已归档的跨周任务';
+      el.boardEmptyDesc.textContent =
+        '在核验工作台运行例会纪要并完成一键拍板后，所有行动项将自动汇总到此处，方便跨周追踪成员负载与闭环进度。';
+      el.boardEmptyActionBtn.textContent = '前往核验工作台';
+      el.boardEmptyActionBtn.dataset.mode = 'workbench';
+    }
+  } else {
+    el.boardEmptyState.hidden = true;
+
+    if (viewMode === 'kanban') {
+      el.boardKanbanView.hidden = false;
+      el.boardListView.hidden = true;
+
+      const todoItems = tasks.filter((t) => t.progress === 'todo');
+      const progItems = tasks.filter((t) => t.progress === 'in_progress');
+      const doneItems = tasks.filter((t) => t.progress === 'done');
+
+      el.kanbanCountTodo.textContent = String(todoItems.length);
+      el.kanbanCountProgress.textContent = String(progItems.length);
+      el.kanbanCountDone.textContent = String(doneItems.length);
+
+      el.kanbanColTodo.innerHTML =
+        todoItems.length > 0
+          ? todoItems.map((t) => renderBoardCard(t, knownMemberNames)).join('')
+          : '<div class="empty-hint">暂无待办任务</div>';
+      el.kanbanColProgress.innerHTML =
+        progItems.length > 0
+          ? progItems.map((t) => renderBoardCard(t, knownMemberNames)).join('')
+          : '<div class="empty-hint">暂无进行中任务</div>';
+      el.kanbanColDone.innerHTML =
+        doneItems.length > 0
+          ? doneItems.map((t) => renderBoardCard(t, knownMemberNames)).join('')
+          : '<div class="empty-hint">暂无已闭环任务</div>';
+
+      bindBoardItemEvents(el.boardKanbanView, knownMemberNames);
+    } else {
+      el.boardKanbanView.hidden = true;
+      el.boardListView.hidden = false;
+
+      // R17: 紧凑列表显式展示进度徽章列，并用 is-updating / aria-busy 锁住正在提交的行
+      el.boardListBody.innerHTML = tasks
+        .map((t) => {
+          const isDone = t.progress === 'done';
+          const isDraft = t.isDraft || t.runStatus !== 'completed';
+          const locked = boardCtrl.isTaskLocked(t.runId, t.taskId);
+          const dueText = t.dueDate
+            ? t.dueDate
+            : t.noDueDateConfirmed
+              ? '暂不设截止日'
+              : '未设截止日';
+          const progLabel = BOARD_PROGRESS_LABELS[t.progress] || t.progress;
+          const progCls = BOARD_PROGRESS_TAG_CLASS[t.progress] || 'tag-needs_owner';
+          return `
+            <tr class="${isDone ? 'is-done' : ''} ${locked ? 'is-updating' : ''}" aria-busy="${locked ? 'true' : 'false'}">
+              <td><span class="prio-badge prio-${escapeHtml(t.priority)}">${escapeHtml(t.priority)}</span></td>
+              <td><span class="tag ${progCls}">${escapeHtml(progLabel)}</span></td>
+              <td>
+                <div class="board-list-title readonly-title">${escapeHtml(t.title)}</div>
+                ${isDraft ? '<span class="tag tag-needs_review" style="margin-top:4px;">待拍板草稿</span>' : ''}
+              </td>
+              <td>${renderBoardOwnerControl(t, knownMemberNames, locked)}</td>
+              <td><span class="readonly-pill ${t.dueDate ? '' : 'pill-muted'}">${escapeHtml(dueText)}</span></td>
+              <td>
+                <div style="font-size:12px;">${escapeHtml(t.runTitle)}</div>
+                ${renderBoardOriginButton(t)}
+              </td>
+              <td>
+                <div class="board-card-btn-group">${renderBoardProgressButtons(t, locked)}</div>
+              </td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      bindBoardItemEvents(el.boardListView, knownMemberNames);
+    }
+  }
+
+  // R16: 仅在当前可见区域恢复键盘焦点，绝不命中隐藏视图中的旧 DOM 节点
+  if (activeFocusKey) {
+    const exact = findVisibleBoardControlByKey(activeFocusKey);
+    if (exact) {
+      exact.focus();
+    } else if (activeFocusKey.startsWith('prog:') || activeFocusKey.startsWith('claim:')) {
+      const visibleScope = viewMode === 'kanban' ? el.boardKanbanView : el.boardListView;
+      const nextBtn = visibleScope?.querySelector('.js-board-prog:not(:disabled), .js-board-claim-open:not(:disabled)');
+      nextBtn?.focus();
+    }
+  }
+}
+
+async function loadBoard() {
+  const token = boardCtrl.beginLoad();
+  syncBoardToolbarControls();
+  el.boardError.hidden = true;
+  try {
+    const params = buildBoardQueryParams(token.filtersSnapshot);
+    const res = await fetch(`/api/board?${params.toString()}`);
+    if (!res.ok) {
+      let msg = `看板数据加载失败（HTTP ${res.status}）`;
+      try {
+        const errBody = await res.json();
+        if (errBody?.message) msg = errBody.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const data = await res.json();
+    if (!boardCtrl.commitLoad(token)) return 'superseded';
+    renderBoard(data);
+    return 'ok';
+  } catch (err) {
+    if (!boardCtrl.failLoad(token)) return 'superseded';
+    syncBoardToolbarControls();
+    el.boardError.textContent = err.message;
+    el.boardError.hidden = false;
+    return 'error';
+  }
+}
+
+el.boardViewKanbanBtn.addEventListener('click', () => {
+  boardCtrl.setViewMode('kanban');
+  if (latestBoardData) renderBoard(latestBoardData, { preserveFocus: false, skipReconcile: true });
+  else syncBoardToolbarControls();
+});
+
+el.boardViewListBtn.addEventListener('click', () => {
+  boardCtrl.setViewMode('list');
+  if (latestBoardData) renderBoard(latestBoardData, { preserveFocus: false, skipReconcile: true });
+  else syncBoardToolbarControls();
+});
+
+document.querySelectorAll('.js-board-prio').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    boardCtrl.updateFilter({ priority: btn.dataset.prio || '' });
+    syncBoardToolbarControls();
+    loadBoard();
+  });
+});
+
+el.boardMeetingFilter.addEventListener('change', () => {
+  boardCtrl.updateFilter({ runId: el.boardMeetingFilter.value || '' });
+  syncBoardToolbarControls();
+  loadBoard();
+});
+
+el.boardSearchInput.addEventListener('input', () => {
+  boardCtrl.updateFilter({ q: el.boardSearchInput.value.trim() });
+  syncBoardToolbarControls();
+  if (boardSearchTimer) clearTimeout(boardSearchTimer);
+  boardSearchTimer = setTimeout(() => {
+    loadBoard();
+  }, 220);
+});
+
+el.boardOpenOnly.addEventListener('change', () => {
+  boardCtrl.updateFilter({ progress: el.boardOpenOnly.checked ? 'open' : '' });
+  syncBoardToolbarControls();
+  loadBoard();
+});
+
+el.boardIncludePending.addEventListener('change', () => {
+  boardCtrl.updateFilter({ includePending: el.boardIncludePending.checked });
+  syncBoardToolbarControls();
+  loadBoard();
+});
+
+function resetBoardFilters() {
+  boardCtrl.resetFilters();
+  el.boardSearchInput.value = '';
+  el.boardMeetingFilter.value = '';
+  el.boardOpenOnly.checked = false;
+  syncBoardToolbarControls();
+  loadBoard();
+}
+
+el.boardResetFiltersBtn.addEventListener('click', resetBoardFilters);
+el.boardRefreshBtn.addEventListener('click', loadBoard);
+el.boardGoWorkbenchBtn.addEventListener('click', () => switchTab('workbench'));
+
+el.boardEmptyActionBtn.addEventListener('click', () => {
+  if (el.boardEmptyActionBtn.dataset.mode === 'reset') {
+    resetBoardFilters();
+  } else {
+    switchTab('workbench');
+  }
+});
+
+// R14: 复制提醒清单冻结筛选与标签快照并受序号保护，防止快速切换后旧结果污染剪贴板
+el.boardCopyMdBtn.addEventListener('click', async () => {
+  if (boardCtrl.isLoading() || boardCtrl.isStale()) {
+    showToast('筛选结果正在同步，请稍候再复制');
+    return;
+  }
+  const committed = boardCtrl.getCommittedFilters();
+  const label = getBoardCopyLabel(committed);
+  const copyToken = boardCtrl.beginCopy(label);
+  try {
+    const params = buildBoardQueryParams(copyToken.filtersSnapshot);
+    params.set('format', 'md');
+    const res = await fetch(`/api/board/export?${params.toString()}`);
+    if (!boardCtrl.isCopyCurrent(copyToken)) return;
+    if (!res.ok) {
+      throw new Error(`导出失败（HTTP ${res.status}）`);
+    }
+    const md = await res.text();
+    if (!boardCtrl.isCopyCurrent(copyToken)) return;
+    if (!md.trim()) throw new Error('导出的提醒清单为空');
+    await navigator.clipboard.writeText(md);
+    if (!boardCtrl.isCopyCurrent(copyToken)) return;
+    const draftHint = copyToken.filtersSnapshot.includePending ? '（含待拍板草稿标注）' : '';
+    showToast(`已复制${copyToken.label}${draftHint}到剪贴板`);
+  } catch (err) {
+    if (!boardCtrl.isCopyCurrent(copyToken)) return;
+    el.boardError.textContent = `复制失败：${err.message}`;
+    el.boardError.hidden = false;
+    showToast(`复制失败：${err.message}`);
+  }
+});
+
 el.confirmBtn.addEventListener('click', () => {
   performSaveConfirmation();
 });
@@ -1786,4 +2713,5 @@ el.refreshHistoryBtn.addEventListener('click', loadHistory);
 renderPresets();
 loadHealth();
 loadHistory();
+loadBoard();
 loadPromptsCatalog();

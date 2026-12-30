@@ -87,9 +87,30 @@ Content-Type: `application/json; charset=utf-8`（导出接口返回 `text/markd
   - 原任务存在 `owner` 冲突时，必须填写最终 `owner` **或** 显式传入 `ownerUnassignedConfirmed: true`（暂不指派/待认领），否则保持 `status: "conflict"`；
   - 原任务存在 `dueDate` 冲突时，必须填写最终 `dueDate` **或** 显式传入 `noDueDateConfirmed: true`（暂不设截止日），否则保持 `status: "conflict"`；双重冲突支持分步裁决并独立持久化裁决标记；若后续撤销且未填具体值，自动依据原始冲突维度恢复 `status: "conflict"`；
   - 对于无冲突但缺负责人的任务，允许传入具体 `owner` 或 `ownerUnassignedConfirmed: true` 直接拍板完成，无需强迫用户手填人名；
-  - 仅当所有任务均无未裁决冲突且已明确负责人（或已拍板暂不指派）时，整单 `status` 转为 `"completed"`，否则保持 `"needs_review"`。
+  - 仅当所有任务均无未裁决冲突且已明确负责人（或已拍板暂不指派）时，整单 `status` 转为 `"completed"`，否则保持 `"needs_review"`；工作台重保存时自动保留各任务在跨周看板中记录的 `progress` 与 `progressUpdatedAt`；
+  - **乐观并发保护（`baseUpdatedAt`）**：客户端提交 `baseUpdatedAt` 时，若服务端记录的 `updatedAt` 已被跨周看板认领或更新，返回 `409 VERSION_CONFLICT` 及 `latestRecord`，防止工作台旧副本覆盖最新变更；同时拒绝系统保留负责人名（`__unassigned__`、`__custom__`）。
 - **AI 决策建议层（`aiProposal`）**：`POST /api/analyze` 在严守事实层防幻觉底线（缺失/冲突仍为 `null`）的前提下，为每条待拍板项额外输出 `aiProposal`（含 `recommendedOwner`、`recommendedDueDate`、`ownerUnassigned`、`ownerCandidates`、`dueDateCandidates`、`confidence`、`reason`），供前端零打字一键拍板。
 - **GET `/api/health`** 额外返回非敏感超时配置 `localTimeoutMs`、`cloudTimeoutMs` 及 `maxTimeoutRetries`，供前端运行进度面板动态展示。
+
+---
+
+## 2B. 跨周例会任务看板与进度流转（v0.7.0 新增）
+
+- **GET** `/api/board`
+  - 查询参数（严格校验，非法枚举返回 `400 BAD_REQUEST`）：
+    - `owner`：成员姓名或 `__unassigned__`（筛选待认领任务）；
+    - `priority`：`P0` / `P1` / `P2`；
+    - `progress`：`all` / `open`（含 `todo` 与 `in_progress`）/ `todo` / `in_progress` / `done`；
+    - `runId`：按来源例会筛选；
+    - `q`：关键词匹配任务标题、负责人、截止日、会议标题或原句；
+    - `includePending`：`true` / `false`（默认 `false`，仅聚合已归档 `completed` 会议；开启后预览待拍板草稿并标记 `isDraft: true`）。
+  - 返回 `summary`（全局聚合）、`filteredSummary`（当前筛选范围精确场次与进度）、`members`（含严格互斥桶 `p0Open` / `nonP0InProgress` / `nonP0Todo` / `done` 及 `loadLevel`）、`meetings`、`tasks`。
+- **PATCH** `/api/runs/:runId/tasks/:taskId/progress`
+  - 请求体为非空 JSON 对象，支持更新 `progress`（`todo` / `in_progress` / `done`）与/或 `owner`（字符串或 `null`，拒绝保留标识 `__unassigned__` / `__custom__`）。
+  - 仅允许对 `status === "completed"` 的已拍板归档会议执行流转与认领；未归档草稿返回 `400` 防止绕过拍板规则；非法路径百分号编码或空 `taskId` 返回 `400`，不存在返回 `404`。
+- **GET** `/api/board/export?format=md|csv`
+  - 复用与 `GET /api/board` 完全一致的参数校验，未知 `format` 返回 `400`；
+  - Markdown 精确区分「筛选范围场次」与「全课题组总览」，包含草稿时显式标注 `【待拍板草稿】`；CSV 新增「会议归档状态」列（`已归档` / `待拍板草稿`），带 UTF-8 BOM 并对所有单元格执行公式注入防护。
 
 ---
 
@@ -103,7 +124,9 @@ Content-Type: `application/json; charset=utf-8`（导出接口返回 `text/markd
 
 ## 4. 统一错误处理与变更记录
 
-- `400 BAD_REQUEST`：`rawText` 为空/超长、JSON 非法、`tasks` 非数组、请求了未启动的 `local-llm` 或未配密钥的 `live-llm`。
-- `404 NOT_FOUND`：记录或接口不存在。
+- `400 BAD_REQUEST`：`rawText` 为空/超长、JSON 非法或非普通对象、URL 路径含非法百分号编码、`tasks` 非数组、非法查询/导出枚举、请求未启动的 `local-llm` 或未配密钥的 `live-llm`、对未拍板草稿调用看板进度接口。
+- `404 NOT_FOUND`：记录、任务或接口不存在。
+- `409 VERSION_CONFLICT`：工作台保存携带的 `baseUpdatedAt` 落后于服务端最新版本（例如跨周看板刚认领了负责人），响应附带 `latestRecord` 供前端提示刷新。
 - **v0.4 变更说明**：精简移除 `/api/compare` 与 `/api/benchmark` 对比评测接口；新增 `conflictTypes`、`noDueDateConfirmed` 字段与 `no_tasks` 状态；收紧全流程共享超时重试上限与上下游任务对齐校验。
 - **v0.6 变更说明**：新增 `aiProposal`（AI 决策建议层，严格与事实层隔离）与 `ownerUnassignedConfirmed`（暂不指派合法拍板态），支持本地模型拟定完整拍板方案、人工一键拍板归档。
+- **v0.7 变更说明**：新增跨周例会任务看板三组接口（`GET /api/board`、`GET /api/board/export`、`PATCH /api/runs/:runId/tasks/:taskId/progress`），新增任务执行进度字段 `progress`/`progressUpdatedAt`（由跨周看板独立维护，不干扰 AI 核验校验边界）及 `409 VERSION_CONFLICT` 乐观并发保护。

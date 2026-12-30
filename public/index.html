@@ -22,6 +22,10 @@
     </div>
     <nav class="tab-nav" aria-label="功能视图切换">
       <button type="button" class="tab-btn active" data-tab="workbench">📋 核验工作台（6 节点工作流）</button>
+      <button type="button" class="tab-btn" data-tab="board">
+        📊 跨周任务看板
+        <span class="nav-count-badge" id="boardNavBadge" hidden>0</span>
+      </button>
       <button type="button" class="tab-btn" data-tab="architecture">🧩 提示词与系统架构</button>
     </nav>
   </header>
@@ -279,7 +283,132 @@
     </div>
   </main>
 
-  <!-- 视图二：提示词与系统架构 -->
+  <!-- 视图二：跨周例会任务看板与成员负载 -->
+  <main id="tab-board" class="tab-panel">
+    <div class="single-container board-container">
+      <!-- 未拍板例会引导条 -->
+      <div id="boardPendingNotice" class="bg-notice board-pending-notice" role="status" aria-live="polite" hidden>
+        <span id="boardPendingText"></span>
+        <div class="bg-notice-actions">
+          <label class="checkbox-inline-toggle">
+            <input type="checkbox" id="boardIncludePending" />
+            <span>预览待拍板草稿</span>
+          </label>
+          <button type="button" class="btn btn-sm btn-primary" id="boardGoWorkbenchBtn">前往工作台拍板</button>
+        </div>
+      </div>
+
+      <!-- 顶部全局摘要与成员负载面板 -->
+      <section class="panel board-overview-panel">
+        <div class="panel-header">
+          <div>
+            <h2>课题组跨周行动项总看板</h2>
+            <p class="hint-text" style="margin:2px 0 0;">跨多场已归档例会聚合任务进度、成员工作量，并支持一键溯源到原会议原句</p>
+          </div>
+          <div class="header-right-actions">
+            <button type="button" class="btn btn-sm btn-primary" id="boardCopyMdBtn">复制当前提醒清单</button>
+            <a class="btn btn-sm btn-ghost" id="boardDownloadCsvLink" href="/api/board/export?format=csv" download>导出看板 .csv</a>
+            <button type="button" class="btn btn-sm btn-ghost" id="boardRefreshBtn">刷新</button>
+          </div>
+        </div>
+
+        <div class="board-kpi-grid" id="boardKpiGrid"></div>
+
+        <div class="workload-section">
+          <div class="card-title-row" style="margin-bottom:8px;">
+            <h4>👥 成员任务负载分布（点击卡片可按成员筛选）</h4>
+            <span class="hint-text" id="boardActiveOwnerHint">当前查看：全部成员</span>
+          </div>
+          <div class="workload-grid" id="boardWorkloadGrid"></div>
+        </div>
+      </section>
+
+      <!-- 筛选与视图切换栏 + 看板/列表内容 -->
+      <section class="panel board-tasks-panel" style="margin-top: 16px;">
+        <div class="board-toolbar">
+          <div class="board-toolbar-left">
+            <div class="segmented" role="group" aria-label="看板视图模式">
+              <button type="button" class="seg-btn active" id="boardViewKanbanBtn" aria-pressed="true">看板列视图</button>
+              <button type="button" class="seg-btn" id="boardViewListBtn" aria-pressed="false">紧凑列表</button>
+            </div>
+            <div class="segmented" role="group" aria-label="优先级筛选">
+              <button type="button" class="seg-btn active js-board-prio" data-prio="" aria-pressed="true">全部优先级</button>
+              <button type="button" class="seg-btn js-board-prio" data-prio="P0" aria-pressed="false">P0</button>
+              <button type="button" class="seg-btn js-board-prio" data-prio="P1" aria-pressed="false">P1</button>
+              <button type="button" class="seg-btn js-board-prio" data-prio="P2" aria-pressed="false">P2</button>
+            </div>
+            <select id="boardMeetingFilter" class="filter-select" aria-label="按来源例会筛选">
+              <option value="">全部已归档例会</option>
+            </select>
+          </div>
+          <div class="board-toolbar-right">
+            <input id="boardSearchInput" class="board-search-input" type="search" placeholder="搜索任务、负责人或会议标题..." aria-label="搜索看板任务" />
+            <label class="checkbox-inline-toggle">
+              <input type="checkbox" id="boardOpenOnly" />
+              <span>仅看未闭环</span>
+            </label>
+            <span id="boardSyncBadge" class="tag tag-retrying" hidden>同步筛选中...</span>
+            <button type="button" class="btn-link" id="boardResetFiltersBtn" hidden>重置筛选</button>
+          </div>
+        </div>
+
+        <div id="boardLiveAnnouncer" class="sr-only" role="status" aria-live="polite"></div>
+        <div id="boardError" class="inline-error" role="alert" hidden style="margin-bottom: 12px;"></div>
+
+        <div id="boardEmptyState" class="empty-state" hidden>
+          <div class="empty-icon">📊</div>
+          <h3 id="boardEmptyTitle">暂无已归档的跨周任务</h3>
+          <p id="boardEmptyDesc">在核验工作台运行例会纪要并完成一键拍板后，所有行动项将自动汇总到此处，方便跨周追踪成员负载与闭环进度。</p>
+          <button type="button" class="btn btn-primary" id="boardEmptyActionBtn" style="margin-top: 8px;">前往核验工作台</button>
+        </div>
+
+        <!-- 看板三列视图 -->
+        <div id="boardKanbanView" class="kanban-grid" hidden>
+          <div class="kanban-col" data-col="todo">
+            <div class="kanban-col-head">
+              <strong>📌 待办</strong>
+              <span class="tag tag-needs_owner" id="kanbanCountTodo">0</span>
+            </div>
+            <div class="kanban-col-body" id="kanbanColTodo"></div>
+          </div>
+          <div class="kanban-col" data-col="in_progress">
+            <div class="kanban-col-head">
+              <strong>⚡ 进行中</strong>
+              <span class="tag tag-retrying" id="kanbanCountProgress">0</span>
+            </div>
+            <div class="kanban-col-body" id="kanbanColProgress"></div>
+          </div>
+          <div class="kanban-col" data-col="done">
+            <div class="kanban-col-head">
+              <strong>✅ 已闭环</strong>
+              <span class="tag tag-verified" id="kanbanCountDone">0</span>
+            </div>
+            <div class="kanban-col-body" id="kanbanColDone"></div>
+          </div>
+        </div>
+
+        <!-- 紧凑列表视图（R17: 增加显式进度状态列） -->
+        <div id="boardListView" class="table-wrap" hidden>
+          <table class="tasks-table board-list-table">
+            <thead>
+              <tr>
+                <th style="width: 7%;">优先级</th>
+                <th style="width: 9%;">进度</th>
+                <th style="width: 26%;">任务内容</th>
+                <th style="width: 13%;">负责人</th>
+                <th style="width: 12%;">截止时间</th>
+                <th style="width: 17%;">来源例会</th>
+                <th style="width: 16%;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="boardListBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- 视图三：提示词与系统架构 -->
   <main id="tab-architecture" class="tab-panel">
     <div class="single-container">
       <section class="panel">
@@ -343,6 +472,27 @@
       <p id="guardDialogBody"></p>
       <div class="guard-dialog-actions" id="guardDialogActions"></div>
     </div>
+  </dialog>
+
+  <!-- R05: 跨周看板统一任务认领/指派对话框（替代 window.prompt，支持候选成员一键点选与键盘操作） -->
+  <dialog id="claimDialog" class="guard-dialog">
+    <form id="claimDialogForm" class="guard-dialog-content" novalidate>
+      <h3 id="claimDialogTitle">认领 / 指派任务负责人</h3>
+      <p id="claimDialogTaskTitle" class="claim-dialog-subtitle"></p>
+      <div id="claimDialogChipsWrap" class="claim-dialog-section">
+        <div class="field-label" style="margin-bottom:6px;">快捷点选课题组成员</div>
+        <div id="claimDialogChips" class="decision-chips"></div>
+      </div>
+      <div class="field" style="margin-top:10px;">
+        <label class="field-label" for="claimDialogInput">或输入负责人姓名</label>
+        <input id="claimDialogInput" type="text" placeholder="例如：小赵、陈博士" autocomplete="off" />
+      </div>
+      <div id="claimDialogError" class="inline-error" role="alert" hidden style="margin-top:8px;"></div>
+      <div class="guard-dialog-actions" style="margin-top:14px;">
+        <button type="button" class="btn btn-sm btn-ghost" id="claimDialogCancelBtn">取消</button>
+        <button type="submit" class="btn btn-sm btn-primary" id="claimDialogSubmitBtn">确认指派</button>
+      </div>
+    </form>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

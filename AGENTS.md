@@ -70,6 +70,8 @@ lab-minutes-demo/
 | `noDueDateConfirmed` | `boolean` | 存在日期冲突时用户是否明确裁决为「暂不设截止日」 |
 | `ownerUnassignedConfirmed` | `boolean` | 原文未指派负责人或负责人冲突时，用户是否明确拍板为「暂不指派（待认领）」 |
 | `aiProposal` | `object \| null` | 仅针对待拍板项生成的 AI 决策建议（推荐负责人/日期、候选人/候选日期 Chips、置信度与理由），严格与事实层 `owner`/`dueDate` 隔离，供人工一键拍板 |
+| `progress` | `"todo" \| "in_progress" \| "done"` | 跨周任务执行进度状态（默认 `"todo"`，正交于 AI 核验状态 `status`，由跨周看板流转并在工作台重保存时保留） |
+| `progressUpdatedAt` | `string \| null` | 最近一次跨周看板进度变更的 ISO 时间戳 |
 
 ## 4. 修改边界与禁用操作
 
