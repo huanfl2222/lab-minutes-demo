@@ -30,39 +30,53 @@ function resolveFromRoot(p, fallbackRel) {
   return path.isAbsolute(target) ? target : path.resolve(ROOT_DIR, target);
 }
 
-export function getConfig() {
-  const llmApiKey = (process.env.LLM_API_KEY || '').trim();
-  const localLlmPort = Number(process.env.LOCAL_LLM_PORT || 8081);
-  const localLlmModelPath = resolveFromRoot(process.env.LOCAL_LLM_MODEL_PATH, 'models/Qwen3-8B-Q4_K_M.gguf');
-  const localLlmBinary = resolveFromRoot(process.env.LOCAL_LLM_BINARY, 'runtime/llama-cpp/llama-server.exe');
+/**
+ * 严格规范化整数配置并限制在 [min, max] 区间内（R07：修正与超时重试硬上限均为 0..1，小数/非数字回退默认值）
+ */
+export function parseBoundedInt(raw, fallback, min, max) {
+  if (raw === undefined || raw === null) return fallback;
+  const str = String(raw).trim();
+  if (!str) return fallback;
+  const num = Number(str);
+  if (!Number.isFinite(num) || !Number.isInteger(num)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(max, num));
+}
+
+export function getConfig(env = process.env) {
+  const llmApiKey = (env.LLM_API_KEY || '').trim();
+  const localLlmPort = parseBoundedInt(env.LOCAL_LLM_PORT, 8081, 1, 65535);
+  const localLlmModelPath = resolveFromRoot(env.LOCAL_LLM_MODEL_PATH, 'models/Qwen3-8B-Q4_K_M.gguf');
+  const localLlmBinary = resolveFromRoot(env.LOCAL_LLM_BINARY, 'runtime/llama-cpp/llama-server.exe');
   const localLlmModelName = path.basename(localLlmModelPath, path.extname(localLlmModelPath));
 
   return {
-    port: Number(process.env.PORT || 3000),
-    defaultEngine: (process.env.LLM_ENGINE || 'auto').trim(),
+    port: parseBoundedInt(env.PORT, 3000, 1, 65535),
+    defaultEngine: (env.LLM_ENGINE || 'auto').trim(),
 
     // 云端 OpenAI 兼容 API 配置
     llmApiKey,
-    llmBaseUrl: (process.env.LLM_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
-    llmModel: process.env.LLM_MODEL || 'gpt-4o-mini',
-    llmTimeoutMs: Number(process.env.LLM_TIMEOUT_MS || 15000),
+    llmBaseUrl: (env.LLM_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
+    llmModel: env.LLM_MODEL || 'gpt-4o-mini',
+    llmTimeoutMs: parseBoundedInt(env.LLM_TIMEOUT_MS, 15000, 1000, 300000),
 
-    // 本地 GGUF 大模型配置（Qwen3-8B-Q4_K_M + llama.cpp）
+    // 本地 GGUF 大模型配置（Qwen3-8B-Q4_K_M + node-llama-cpp）
     localLlmPort,
-    localLlmBaseUrl: (process.env.LOCAL_LLM_BASE_URL || `http://127.0.0.1:${localLlmPort}/v1`).replace(/\/+$/, ''),
+    localLlmBaseUrl: (env.LOCAL_LLM_BASE_URL || `http://127.0.0.1:${localLlmPort}/v1`).replace(/\/+$/, ''),
     localLlmModelsDir: path.join(ROOT_DIR, 'models'),
     localLlmModelPath,
     localLlmModelName,
     localLlmBinary,
-    localLlmGpuLayers: Number(process.env.LOCAL_LLM_GPU_LAYERS ?? 99),
-    localLlmCtxSize: Number(process.env.LOCAL_LLM_CTX_SIZE || 4096),
-    localLlmThreads: Number(process.env.LOCAL_LLM_THREADS || 8),
-    localLlmTimeoutMs: Number(process.env.LOCAL_LLM_TIMEOUT_MS || 90000),
-    localLlmEnableThinking: process.env.LOCAL_LLM_ENABLE_THINKING === 'true',
+    localLlmGpuLayers: parseBoundedInt(env.LOCAL_LLM_GPU_LAYERS, 99, 0, 999),
+    localLlmCtxSize: parseBoundedInt(env.LOCAL_LLM_CTX_SIZE, 4096, 512, 32768),
+    localLlmThreads: parseBoundedInt(env.LOCAL_LLM_THREADS, 8, 1, 64),
+    localLlmTimeoutMs: parseBoundedInt(env.LOCAL_LLM_TIMEOUT_MS, 90000, 1000, 300000),
+    localLlmEnableThinking: env.LOCAL_LLM_ENABLE_THINKING === 'true',
 
-    // 重试硬上限
-    maxRepairAttempts: Math.max(0, Math.min(2, Number(process.env.MAX_REPAIR_ATTEMPTS ?? 1))),
-    maxTimeoutRetries: Math.max(0, Math.min(2, Number(process.env.MAX_TIMEOUT_RETRIES ?? 1))),
+    // 严格遵守课程要求硬上限：修正上限与全局超时重试上限均限定为 0..1
+    maxRepairAttempts: parseBoundedInt(env.MAX_REPAIR_ATTEMPTS, 1, 0, 1),
+    maxTimeoutRetries: parseBoundedInt(env.MAX_TIMEOUT_RETRIES, 1, 0, 1),
 
     mode: llmApiKey ? 'live-llm' : 'demo-mock',
     dataDir: path.join(ROOT_DIR, 'data'),

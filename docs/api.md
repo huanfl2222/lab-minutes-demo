@@ -83,10 +83,11 @@ Content-Type: `application/json; charset=utf-8`（导出接口返回 `text/markd
 }
 ```
 - **逐项裁决校验规则**：
+  - 预校验每行必须为对象、非空 `title`、唯一 `id`、合法 `priority`；`noDueDateConfirmed` 必须严格为布尔值且不得与非空 `dueDate` 同时提交；禁止篡改既有任务权威 `evidence`，新增任务若绑定原句必须精确命中原文；失败返回 `400` 及精确 `rowIndex` 与 `field`；
   - 原任务存在 `owner` 冲突时，必须填写最终 `owner`，否则保持 `status: "conflict"`；
-  - 原任务存在 `dueDate` 冲突时，必须填写最终 `dueDate` **或** 显式传入 `noDueDateConfirmed: true`（暂不设截止日），否则保持 `status: "conflict"`；
-  - 原文从未提及日期的普通任务允许 `dueDate: null`；
+  - 原任务存在 `dueDate` 冲突时，必须填写最终 `dueDate` **或** 显式传入 `noDueDateConfirmed: true`（暂不设截止日），否则保持 `status: "conflict"`；双重冲突支持分步裁决并独立持久化 `noDueDateConfirmed`；若后续撤销「暂不设截止日」且未填日期，自动依据原始冲突维度恢复 `status: "conflict"`；
   - 仅当所有任务均无未裁决冲突且已填写 `owner` 时，整单 `status` 转为 `"completed"`，否则保持 `"needs_review"`。
+- **GET `/api/health`** 额外返回非敏感超时配置 `localTimeoutMs`、`cloudTimeoutMs` 及 `maxTimeoutRetries`，供前端运行进度面板动态展示。
 
 ---
 

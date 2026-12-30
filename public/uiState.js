@@ -1,0 +1,216 @@
+/**
+ * 前端纯逻辑状态模块（同时供 public/app.js 与 node:test 单元测试复用）
+ * 涵盖：区间证据高亮（严格半开重叠）、待处理分诊统计、无截止日裁决保留、动态引擎配置与异步过期响应防抖
+ */
+
+export function splitSourceSentences(rawText) {
+  const matches = String(rawText || '').match(/[^。！？；\n]+[。！？；]?/g) || [];
+  return matches.map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * R12 & CR06: 基于原始字符串计算全部命中区间，仅合并严格重叠区间（curr.start < prev.end），
+ * 保留相邻重复匹配（如 'abab' 匹配 'ab' 返回 2 个独立区间供逐个循环定位）
+ */
+export function computeHighlightRanges(rawText, evidences = []) {
+  const source = String(rawText || '');
+  if (!source) return [];
+
+  const list = Array.isArray(evidences) ? evidences : evidences ? [evidences] : [];
+  const segments = list
+    .flatMap((ev) => String(ev || '').split(/\s+\/\s+/))
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (segments.length === 0) return [];
+
+  const rawRanges = [];
+  const uniqueSegs = [...new Set(segments)];
+  for (const seg of uniqueSegs) {
+    let from = 0;
+    while (from <= source.length - seg.length) {
+      const idx = source.indexOf(seg, from);
+      if (idx === -1) break;
+      rawRanges.push({ start: idx, end: idx + seg.length });
+      from = idx + seg.length;
+    }
+  }
+
+  if (rawRanges.length === 0) return [];
+  rawRanges.sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const merged = [rawRanges[0]];
+  for (let i = 1; i < rawRanges.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    const curr = rawRanges[i];
+    // 严格重叠才合并（半开区间 [start, end)），相邻区间保持独立以便准确计数和循环跳转
+    if (curr.start < prev.end) {
+      prev.end = Math.max(prev.end, curr.end);
+    } else {
+      merged.push({ ...curr });
+    }
+  }
+
+  return merged.map((r, index) => ({
+    index,
+    start: r.start,
+    end: r.end,
+    text: source.slice(r.start, r.end)
+  }));
+}
+
+export function normalizeTaskForEditor(task) {
+  const dueDate = typeof task.dueDate === 'string' && task.dueDate.trim() ? task.dueDate.trim() : null;
+  return {
+    id: String(task.id || '').trim(),
+    title: String(task.title || '').trim(),
+    owner: typeof task.owner === 'string' && task.owner.trim() ? task.owner.trim() : null,
+    dueDate,
+    priority: ['P0', 'P1', 'P2'].includes(task.priority) ? task.priority : 'P1',
+    evidence: String(task.evidence || '').trim(),
+    status: task.status || 'needs_owner',
+    conflictNote: task.conflictNote ? String(task.conflictNote) : null,
+    conflictTypes: Array.isArray(task.conflictTypes) ? [...task.conflictTypes] : [],
+    noDueDateConfirmed: dueDate ? false : Boolean(task.noDueDateConfirmed),
+    isManualNew: Boolean(task.isManualNew)
+  };
+}
+
+export function isTaskPending(task) {
+  const hasConflict = task.status === 'conflict' || (Array.isArray(task.conflictTypes) && task.conflictTypes.length > 0);
+  const missingOwner = !task.owner;
+  return hasConflict || missingOwner;
+}
+
+export function computeTriageSummary(tasks = []) {
+  let conflictCount = 0;
+  let missingOwnerCount = 0;
+  let doneCount = 0;
+
+  for (const t of tasks) {
+    const hasConflict = t.status === 'conflict' || (Array.isArray(t.conflictTypes) && t.conflictTypes.length > 0);
+    if (hasConflict) {
+      conflictCount += 1;
+    } else if (!t.owner) {
+      missingOwnerCount += 1;
+    } else {
+      doneCount += 1;
+    }
+  }
+
+  return {
+    total: tasks.length,
+    conflictCount,
+    missingOwnerCount,
+    doneCount,
+    pendingCount: conflictCount + missingOwnerCount
+  };
+}
+
+/**
+ * CR05: 从上次定位的任务 ID 之后循环查找下一个待处理任务 ID
+ */
+export function findNextPendingTaskId(tasks = [], lastTaskId = null) {
+  const pendingIds = tasks.filter((t) => isTaskPending(t)).map((t) => t.id);
+  if (pendingIds.length === 0) return null;
+  if (!lastTaskId) return pendingIds[0];
+  const idx = pendingIds.indexOf(lastTaskId);
+  if (idx === -1) return pendingIds[0];
+  return pendingIds[(idx + 1) % pendingIds.length];
+}
+
+/**
+ * R06 & CR07: 动态读取健康接口实际生效的超时与重试配置，避免硬编码与后端配置冲突
+ */
+export function resolveEffectiveEngineInfo(selectedEngine, healthSnapshot = null) {
+  const localReady = Boolean(healthSnapshot?.localLlm?.ready);
+  const localModel = healthSnapshot?.localLlm?.modelName || 'Qwen3-8B-Q4_K_M';
+  const localDevice = healthSnapshot?.localLlm?.device || '本机算力';
+  const cloudConfigured = Boolean(healthSnapshot?.cloudConfigured);
+  const maxRetries = typeof healthSnapshot?.maxTimeoutRetries === 'number' ? healthSnapshot.maxTimeoutRetries : 1;
+  const localTimeoutSec = Math.round((healthSnapshot?.localTimeoutMs || 90000) / 1000);
+  const cloudTimeoutSec = Math.round((healthSnapshot?.cloudTimeoutMs || 15000) / 1000);
+  const retryDesc = maxRetries > 0 ? `全流程最多重试 ${maxRetries} 次` : '已配置为不自动重试（超时即转人工）';
+
+  let effective = selectedEngine || 'demo-mock';
+  if (effective === 'auto') {
+    if (localReady) effective = 'local-llm';
+    else if (cloudConfigured) effective = 'live-llm';
+    else effective = 'demo-mock';
+  }
+
+  if (effective === 'local-llm') {
+    return {
+      engine: 'local-llm',
+      label: `本机大模型 ${localModel}（${localDevice}）`,
+      expectedRange: '预计 15–45 秒（含冲突自动修正时约 25–55 秒）',
+      timeoutNote: `单次调用超时阈值 ${localTimeoutSec} 秒，${retryDesc}，超限自动转人工回退`,
+      isSlow: true
+    };
+  }
+  if (effective === 'live-llm') {
+    return {
+      engine: 'live-llm',
+      label: `云端 API（${healthSnapshot?.model || 'OpenAI 兼容接口'}）`,
+      expectedRange: '预计 3–15 秒',
+      timeoutNote: `单次调用超时阈值 ${cloudTimeoutSec} 秒，${retryDesc}`,
+      isSlow: true
+    };
+  }
+  return {
+    engine: 'demo-mock',
+    label: '离线规则演示引擎（demo-mock）',
+    expectedRange: '预计 < 1 秒',
+    timeoutNote: `本地确定性规则引擎（${retryDesc}），支持故障注入演示`,
+    isSlow: false
+  };
+}
+
+/**
+ * R05, CR01, CR02: 异步请求序号与编辑版本协调器
+ * - 历史加载同时校验 viewSeq 与 editVersion，防止响应前新编辑被旧点击覆盖
+ * - 保存同时校验 runId、viewSeq 与 editVersion，防止保存期间新编辑被旧 PATCH 覆盖
+ */
+export function createAsyncGuard() {
+  let viewSeq = 0;
+  let editVersion = 0;
+  let currentRunId = null;
+
+  return {
+    getState() {
+      return { viewSeq, editVersion, currentRunId };
+    },
+    markViewChanged(runId = null) {
+      viewSeq += 1;
+      currentRunId = runId;
+      return viewSeq;
+    },
+    markEdited() {
+      editVersion += 1;
+      return editVersion;
+    },
+    beginHistoryLoad() {
+      viewSeq += 1;
+      return { reqSeq: viewSeq, startEditVersion: editVersion };
+    },
+    canApplyHistoryLoad(token) {
+      return token.reqSeq === viewSeq && token.startEditVersion === editVersion;
+    },
+    beginAnalyze() {
+      return { startViewSeq: viewSeq, startEditVersion: editVersion, startRunId: currentRunId };
+    },
+    shouldAutoRenderAnalyzeResult(token) {
+      return token.startViewSeq === viewSeq && token.startEditVersion === editVersion;
+    },
+    beginSave(runId) {
+      return { runId, startViewSeq: viewSeq, startEditVersion: editVersion };
+    },
+    canApplySaveResult(token) {
+      return (
+        token.runId === currentRunId &&
+        token.startViewSeq === viewSeq &&
+        token.startEditVersion === editVersion
+      );
+    }
+  };
+}

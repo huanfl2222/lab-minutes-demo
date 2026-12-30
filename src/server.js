@@ -9,6 +9,7 @@ import { MeetingWorkflowOrchestrator } from './workflow/orchestrator.js';
 import { exportRunToMarkdown, exportRunToCsv } from './workflow/exporter.js';
 import { getPromptCatalog } from './prompts/meetingPrompts.js';
 import { detectEvidenceConflicts } from './workflow/textRules.js';
+import { evidenceExistsInSource } from './workflow/validator.js';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -56,19 +57,24 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
   });
 }
 
-function resolvePreviousConflictTypes(prevTask) {
+function resolveOriginalConflictTypes(prevTask) {
   if (!prevTask) return [];
-  if (Array.isArray(prevTask.conflictTypes) && prevTask.conflictTypes.length > 0) {
-    return [...prevTask.conflictTypes];
+  const types = new Set();
+  if (Array.isArray(prevTask.originalConflictTypes)) {
+    for (const ct of prevTask.originalConflictTypes) types.add(ct);
   }
-  const hasConflict = prevTask.status === 'conflict' || Boolean(prevTask.conflictNote);
-  if (!hasConflict) return [];
-  const inferred = detectEvidenceConflicts(prevTask.evidence || '').conflictTypes;
-  if (inferred.length > 0) return inferred;
-  const fallback = [];
-  if (!prevTask.owner) fallback.push('owner');
-  if (!prevTask.dueDate) fallback.push('dueDate');
-  return fallback;
+  if (Array.isArray(prevTask.conflictTypes)) {
+    for (const ct of prevTask.conflictTypes) types.add(ct);
+  }
+  // CR04: 始终结合可信原文证据重新推导原始冲突维度，确保撤销「暂不设截止日」后能恢复日期冲突
+  const fromEvidence = detectEvidenceConflicts(prevTask.evidence || '').conflictTypes;
+  for (const ct of fromEvidence) types.add(ct);
+
+  if (types.size === 0 && (prevTask.status === 'conflict' || Boolean(prevTask.conflictNote))) {
+    if (!prevTask.owner) types.add('owner');
+    if (!prevTask.dueDate && !prevTask.noDueDateConfirmed) types.add('dueDate');
+  }
+  return [...types];
 }
 
 export function createAppServer(customConfig = null) {
@@ -105,7 +111,9 @@ export function createAppServer(customConfig = null) {
           localLlm: localStatus,
           maxRepairAttempts: config.maxRepairAttempts,
           maxTimeoutRetries: config.maxTimeoutRetries,
-          timeoutMs: activeEngine === 'local-llm' ? config.localLlmTimeoutMs : config.llmTimeoutMs
+          timeoutMs: activeEngine === 'local-llm' ? config.localLlmTimeoutMs : config.llmTimeoutMs,
+          localTimeoutMs: config.localLlmTimeoutMs,
+          cloudTimeoutMs: config.llmTimeoutMs
         });
       }
 
@@ -207,39 +215,201 @@ export function createAppServer(customConfig = null) {
         return;
       }
 
-      // API 7: 人工确认并保存补充/裁决后的任务（逐项校验冲突是否已真实解决）
+      // API 7: 人工确认并保存补充/裁决后的任务（R03/R08/R09/CR04/CR08）
       const confirmMatch = pathname.match(/^\/api\/runs\/([^/]+)\/confirm$/);
       if (req.method === 'PATCH' && confirmMatch) {
         const runId = decodeURIComponent(confirmMatch[1]);
+        // CR08: 先读取请求体，再获取最新记录，降低 PATCH 与 DELETE 并发窗口
         const body = await readJsonBody(req);
         if (!Array.isArray(body.tasks)) {
-          return sendJson(res, 400, { error: 'BAD_REQUEST', message: 'tasks 必须为数组' });
+          return sendJson(res, 400, { error: 'BAD_REQUEST', message: 'tasks 必须为数组', field: 'tasks' });
         }
 
+        const existingRecord = runStore.getRun(runId);
+        if (!existingRecord) {
+          return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到对应的分析记录' });
+        }
+
+        const prevMap = new Map(
+          (existingRecord.tasks || []).map((t) => [String(t.id || '').trim(), t])
+        );
+        const seenIds = new Set();
+        const allowedPriorities = new Set(['P0', 'P1', 'P2']);
+
+        // 第一阶段：严格预校验每一行，失败即返回精确行号与字段，不污染存储
+        for (let idx = 0; idx < body.tasks.length; idx += 1) {
+          const rowNum = idx + 1;
+          const t = body.tasks[idx];
+          if (!t || typeof t !== 'object' || Array.isArray(t)) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行任务格式错误：必须为对象`,
+              rowIndex: idx,
+              field: 'tasks'
+            });
+          }
+
+          const normId = typeof t.id === 'string' ? t.id.trim() : '';
+          if (!normId) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行缺少有效的任务 ID`,
+              rowIndex: idx,
+              field: 'id'
+            });
+          }
+          if (seenIds.has(normId)) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行任务 ID「${normId}」重复，请保持任务 ID 唯一`,
+              rowIndex: idx,
+              field: 'id'
+            });
+          }
+          seenIds.add(normId);
+
+          if (typeof t.title !== 'string' || !t.title.trim()) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行任务描述（title）不能为空`,
+              rowIndex: idx,
+              field: 'title'
+            });
+          }
+
+          if (t.owner !== undefined && t.owner !== null && typeof t.owner !== 'string') {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行负责人（owner）必须为字符串或 null`,
+              rowIndex: idx,
+              field: 'owner'
+            });
+          }
+
+          if (t.dueDate !== undefined && t.dueDate !== null && typeof t.dueDate !== 'string') {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行截止日期（dueDate）必须为字符串或 null`,
+              rowIndex: idx,
+              field: 'dueDate'
+            });
+          }
+
+          if (t.priority !== undefined && t.priority !== null && !allowedPriorities.has(t.priority)) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行优先级（priority）仅允许 P0 / P1 / P2`,
+              rowIndex: idx,
+              field: 'priority'
+            });
+          }
+
+          // R09: 严格校验布尔类型与日期互斥
+          if (t.noDueDateConfirmed !== undefined && typeof t.noDueDateConfirmed !== 'boolean') {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行无截止日裁决（noDueDateConfirmed）必须为布尔值 true 或 false`,
+              rowIndex: idx,
+              field: 'noDueDateConfirmed'
+            });
+          }
+
+          const normDue = typeof t.dueDate === 'string' && t.dueDate.trim() ? t.dueDate.trim() : null;
+          if (t.noDueDateConfirmed === true && normDue !== null) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行同时填写了截止日期「${normDue}」与「暂不设截止日」，请二选一`,
+              rowIndex: idx,
+              field: 'dueDate'
+            });
+          }
+
+          // R08: 校验原文证据可信性（已有任务继承权威证据，禁止伪造；新增任务允许空或必须精确命中原文）
+          if (t.evidence !== undefined && t.evidence !== null && typeof t.evidence !== 'string') {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行原文证据（evidence）必须为字符串`,
+              rowIndex: idx,
+              field: 'evidence'
+            });
+          }
+
+          const prevTask = prevMap.get(normId) || null;
+          const submittedEv = typeof t.evidence === 'string' ? t.evidence.trim() : '';
+          if (prevTask) {
+            const trustedEv = String(prevTask.evidence || '').trim();
+            if (trustedEv && submittedEv && submittedEv !== trustedEv) {
+              return sendJson(res, 400, {
+                error: 'BAD_REQUEST',
+                message: `第 ${rowNum} 行禁止篡改既有任务的权威原文证据`,
+                rowIndex: idx,
+                field: 'evidence'
+              });
+            }
+            if (!trustedEv && submittedEv && !evidenceExistsInSource(submittedEv, existingRecord.rawText)) {
+              return sendJson(res, 400, {
+                error: 'BAD_REQUEST',
+                message: `第 ${rowNum} 行绑定的原文证据未在会议原文中找到精确匹配`,
+                rowIndex: idx,
+                field: 'evidence'
+              });
+            }
+          } else if (submittedEv && !evidenceExistsInSource(submittedEv, existingRecord.rawText)) {
+            return sendJson(res, 400, {
+              error: 'BAD_REQUEST',
+              message: `第 ${rowNum} 行新增任务的原文证据未在会议原文中找到精确匹配`,
+              rowIndex: idx,
+              field: 'evidence'
+            });
+          }
+        }
+
+        // 第二阶段：应用更新，逐项独立持久化冲突维度与无截止日裁决（R03）
         const updated = runStore.updateRun(runId, (existing) => {
-          const prevMap = new Map((existing.tasks || []).map((t) => [t.id, t]));
+          const curPrevMap = new Map(
+            (existing.tasks || []).map((t) => [String(t.id || '').trim(), t])
+          );
           const reviewReasons = [];
 
-          const normalizedTasks = body.tasks.map((t, idx) => {
-            const id = typeof t.id === 'string' && t.id.trim() ? t.id.trim() : `task-${idx + 1}`;
-            const prevTask = prevMap.get(id) || null;
-            const title = String(t.title || '').trim() || '未命名任务';
+          const normalizedTasks = body.tasks.map((t) => {
+            const id = t.id.trim();
+            const prevTask = curPrevMap.get(id) || null;
+            const title = t.title.trim();
             const owner = typeof t.owner === 'string' && t.owner.trim() ? t.owner.trim() : null;
             const dueDate = typeof t.dueDate === 'string' && t.dueDate.trim() ? t.dueDate.trim() : null;
-            const noDueDateConfirmed = Boolean(t.noDueDateConfirmed) && !dueDate;
-            const evidence = String(t.evidence ?? prevTask?.evidence ?? '').trim();
 
-            const prevConflictTypes = resolvePreviousConflictTypes(prevTask);
+            // R03: 独立计算并持久化 noDueDateConfirmed；仅当填写了新日期或显式传 false 时撤销
+            let noDueDateConfirmed = false;
+            if (dueDate !== null) {
+              noDueDateConfirmed = false;
+            } else if (t.noDueDateConfirmed === true) {
+              noDueDateConfirmed = true;
+            } else if (t.noDueDateConfirmed === false) {
+              noDueDateConfirmed = false;
+            } else {
+              noDueDateConfirmed = Boolean(prevTask?.noDueDateConfirmed);
+            }
+
+            const trustedPrevEv = prevTask ? String(prevTask.evidence || '').trim() : '';
+            const submittedEv = typeof t.evidence === 'string' ? t.evidence.trim() : '';
+            const evidence = trustedPrevEv || submittedEv;
+
+            const originalConflictTypes = resolveOriginalConflictTypes(prevTask);
+            const originalConflictNote =
+              prevTask?.originalConflictNote ||
+              prevTask?.conflictNote ||
+              (originalConflictTypes.length > 0
+                ? `原文存在未裁决的${originalConflictTypes.map((c) => (c === 'owner' ? '负责人' : '截止日期')).join('与')}冲突：${evidence}`
+                : null);
+
             const remainingConflictTypes = [];
-
-            if (prevConflictTypes.includes('owner') && !owner) {
+            if (originalConflictTypes.includes('owner') && !owner) {
               remainingConflictTypes.push('owner');
             }
-            if (prevConflictTypes.includes('dueDate') && !dueDate && !noDueDateConfirmed) {
+            if (originalConflictTypes.includes('dueDate') && !dueDate && !noDueDateConfirmed) {
               remainingConflictTypes.push('dueDate');
             }
 
-            // 未裁决冲突不得被静默标为完成
             if (remainingConflictTypes.length > 0) {
               const reasonParts = [];
               if (remainingConflictTypes.includes('owner')) {
@@ -258,9 +428,11 @@ export function createAppServer(customConfig = null) {
                 priority: 'P0',
                 evidence,
                 status: 'conflict',
-                conflictNote: prevTask?.conflictNote || t.conflictNote || '存在未裁决的信息冲突',
+                conflictNote: originalConflictNote || t.conflictNote || '存在未裁决的信息冲突',
+                originalConflictNote,
                 conflictTypes: remainingConflictTypes,
-                noDueDateConfirmed: false
+                originalConflictTypes,
+                noDueDateConfirmed
               };
             }
 
@@ -271,11 +443,13 @@ export function createAppServer(customConfig = null) {
                 title,
                 owner: null,
                 dueDate,
-                priority: ['P0', 'P1', 'P2'].includes(t.priority) ? t.priority : 'P1',
+                priority: allowedPriorities.has(t.priority) ? t.priority : 'P1',
                 evidence,
                 status: 'needs_owner',
                 conflictNote: null,
+                originalConflictNote,
                 conflictTypes: [],
+                originalConflictTypes,
                 noDueDateConfirmed
               };
             }
@@ -285,17 +459,19 @@ export function createAppServer(customConfig = null) {
               title,
               owner,
               dueDate,
-              priority: ['P0', 'P1', 'P2'].includes(t.priority) ? t.priority : 'P1',
+              priority: allowedPriorities.has(t.priority) ? t.priority : 'P1',
               evidence,
               status: 'manual_confirmed',
               conflictNote: null,
+              originalConflictNote,
               conflictTypes: [],
+              originalConflictTypes,
               noDueDateConfirmed
             };
           });
 
           const now = new Date().toISOString();
-          const note = (body.reviewerNote || '').trim();
+          const note = typeof body.reviewerNote === 'string' ? body.reviewerNote.trim() : '';
           const nextStatus =
             normalizedTasks.length === 0
               ? 'no_tasks'
@@ -332,7 +508,7 @@ export function createAppServer(customConfig = null) {
         });
 
         if (!updated) {
-          return sendJson(res, 404, { error: 'NOT_FOUND', message: '未找到对应的分析记录' });
+          return sendJson(res, 404, { error: 'NOT_FOUND', message: '分析记录在保存前已被删除' });
         }
         return sendJson(res, 200, updated);
       }

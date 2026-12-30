@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "start:local": "node src/server.js --with-local-llm",
-    "test": "node --test tests/workflow.test.js tests/system.test.js",
+    "test": "node --test tests/workflow.test.js tests/system.test.js tests/codex-regression.test.js",
     "test:local-llm": "node scripts/run-system-test.js"
   },
   "engines": {

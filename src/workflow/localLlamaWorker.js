@@ -62,7 +62,7 @@ function readJson(req) {
   });
 }
 
-async function runInference(body) {
+async function runInference(body, signal) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const systemMsg = messages.find((m) => m.role === 'system')?.content || '';
   const userMsgs = messages.filter((m) => m.role !== 'system').map((m) => m.content).join('\n\n');
@@ -76,6 +76,10 @@ async function runInference(body) {
     ? `${systemMsg}\n/no_think`
     : systemMsg;
 
+  if (signal?.aborted) {
+    throw Object.assign(new Error('客户端已断开，跳过过期推理请求'), { code: 'CLIENT_ABORTED' });
+  }
+
   const sequence = context.getSequence();
   const session = new LlamaChatSession({
     contextSequence: sequence,
@@ -88,6 +92,7 @@ async function runInference(body) {
     const content = await session.prompt(userMsgs, {
       temperature,
       maxTokens,
+      signal,
       grammar: wantJson ? jsonGrammar : undefined,
       onTextChunk: () => {
         generatedTokens += 1;
@@ -116,7 +121,7 @@ async function runInference(body) {
       },
       timings: {
         predicted_per_second: speed,
-        elapsed_ms: Date.now() - startMs
+        inference_ms: Date.now() - startMs
       }
     };
   } finally {
@@ -142,13 +147,49 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 503, { error: { message: 'Loading model, please wait' } });
       }
       const body = await readJson(req);
-      // 串行队列保护单上下文安全推理
-      const result = await new Promise((resolve, reject) => {
-        activeQueue = activeQueue
-          .then(() => runInference(body))
-          .then(resolve, reject);
-      });
-      return sendJson(res, 200, result);
+      // R14: 监听客户端断开/超时，跳过排队中的过期请求并传入取消信号释放上下文
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      req.on('aborted', onClose);
+      res.on('close', onClose);
+
+      const enqueuedAt = Date.now();
+      try {
+        const result = await new Promise((resolve, reject) => {
+          activeQueue = activeQueue
+            .catch(() => undefined)
+            .then(async () => {
+              if (abortController.signal.aborted || res.destroyed || res.writableEnded) {
+                throw Object.assign(new Error('客户端已断开，跳过过期排队推理'), { code: 'CLIENT_ABORTED' });
+              }
+              const queueWaitMs = Date.now() - enqueuedAt;
+              const out = await runInference(body, abortController.signal);
+              out.timings.queue_wait_ms = queueWaitMs;
+              return out;
+            })
+            .then(resolve, reject);
+        });
+        if (!res.writableEnded && !res.destroyed) {
+          return sendJson(res, 200, result);
+        }
+        return;
+      } catch (err) {
+        if (err?.code === 'CLIENT_ABORTED' || abortController.signal.aborted) {
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(499);
+            res.end();
+          }
+          return;
+        }
+        throw err;
+      } finally {
+        req.off('aborted', onClose);
+        res.off('close', onClose);
+      }
     }
 
     sendJson(res, 404, { error: 'Not found' });

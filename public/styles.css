@@ -21,6 +21,11 @@
   box-sizing: border-box;
 }
 
+/* R10: 确保所有带 display:flex/inline-flex/inline-block 的元素严格服从 hidden 属性 */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -641,8 +646,14 @@ select:focus {
 mark.ev-highlight {
   background: #fde047;
   color: #111827;
-  padding: 1px 2px;
+  padding: 1px 3px;
   border-radius: 3px;
+  transition: box-shadow 0.2s ease, background 0.2s ease;
+}
+
+mark.ev-highlight.ev-active {
+  background: #fbbf24;
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.35);
 }
 
 .table-wrap {
@@ -1092,4 +1103,262 @@ mark.ev-highlight {
 
 .local-llm-actions .btn-primary {
   flex: none;
+}
+
+/* R06: 长耗时运行进度面板 */
+.running-panel {
+  border: 1px solid #93c5c9;
+  background: linear-gradient(180deg, #eff8f9 0%, #ffffff 100%);
+  border-radius: 10px;
+  padding: 14px;
+  margin-bottom: 14px;
+}
+
+.running-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.running-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--primary-dark);
+}
+
+.spinner {
+  width: 16px;
+  height: 16px;
+  border: 2.5px solid #c5dfe2;
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.indeterminate-track {
+  position: relative;
+  height: 6px;
+  background: #dcebed;
+  border-radius: 999px;
+  overflow: hidden;
+  margin: 10px 0;
+}
+
+.indeterminate-bar {
+  position: absolute;
+  top: 0;
+  left: -40%;
+  width: 40%;
+  height: 100%;
+  background: linear-gradient(90deg, var(--primary) 0%, #1d8a93 100%);
+  border-radius: 999px;
+  animation: slideProgress 1.6s ease-in-out infinite;
+}
+
+@keyframes slideProgress {
+  0% { left: -40%; }
+  100% { left: 100%; }
+}
+
+.running-meta {
+  font-size: 12.5px;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* R05: 后台分析完成非侵入通知条 */
+.bg-notice {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  border: 1px solid #86efac;
+  background: #f0fdf4;
+  color: #14532d;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+
+.bg-notice-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* R16: 任务优先分诊条与吸底保存栏 */
+.triage-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: #f7fbfb;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+}
+
+.triage-counts {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.triage-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+}
+
+.seg-btn {
+  border: none;
+  background: transparent;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.seg-btn.active {
+  background: var(--primary);
+  color: #fff;
+}
+
+.source-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.source-text {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.sticky-confirm-wrap {
+  position: sticky;
+  bottom: 8px;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(4px);
+  border-top: 1px solid var(--border);
+  margin: 12px -14px -14px;
+  padding: 12px 14px;
+  border-radius: 0 0 10px 10px;
+}
+
+tr.row-error-flash {
+  background: #fff1f2 !important;
+}
+
+tr.row-focus-pulse {
+  background: #fef9c3 !important;
+  transition: background 0.4s ease;
+}
+
+.tasks-card.is-saving {
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.no-due-badge-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--success);
+}
+
+.tech-details-box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  margin-bottom: 14px;
+}
+
+.tech-details-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 12px 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--primary-dark);
+}
+
+.tech-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.tech-details-body {
+  padding: 0 14px 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+/* R04: 统一确认弹窗 */
+.guard-dialog {
+  border: none;
+  border-radius: 14px;
+  padding: 0;
+  max-width: 440px;
+  width: calc(100% - 32px);
+  box-shadow: 0 20px 50px rgba(10, 61, 66, 0.25);
+}
+
+.guard-dialog::backdrop {
+  background: rgba(16, 42, 46, 0.45);
+}
+
+.guard-dialog-content {
+  padding: 20px;
+}
+
+.guard-dialog-content h3 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  color: var(--primary-dark);
+}
+
+.guard-dialog-content p {
+  margin: 0 0 16px;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+.guard-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
 }

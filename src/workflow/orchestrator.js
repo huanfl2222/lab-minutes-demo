@@ -498,9 +498,10 @@ export class MeetingWorkflowOrchestrator {
         detail: { reviewReasons }
       });
     } else {
-      const node1Map = new Map(node1Tasks.map((t) => [t.id, t]));
+      const node1Map = new Map(node1Tasks.map((t) => [String(t.id).trim(), t]));
       finalTasks = validation.data.tasks.map((t) => {
-        const orig = node1Map.get(t.id);
+        const normId = String(t.id).trim();
+        const orig = node1Map.get(normId);
         const authoritativeEvidence = orig ? orig.evidence.trim() : t.evidence.trim();
         const owner = typeof t.owner === 'string' && t.owner.trim() ? t.owner.trim() : null;
         const dueDate = typeof t.dueDate === 'string' && t.dueDate.trim() ? t.dueDate.trim() : null;

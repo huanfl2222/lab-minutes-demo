@@ -117,7 +117,7 @@
             <button type="submit" class="btn btn-primary" id="submitBtn">运行 6 节点 AI 核验工作流</button>
             <button type="button" class="btn btn-ghost" id="clearBtn">清空</button>
           </div>
-          <div class="inline-error" id="formError" hidden></div>
+          <div class="inline-error" id="formError" role="alert" hidden></div>
         </form>
 
         <div class="history-section">
@@ -140,10 +140,10 @@
         </div>
       </section>
 
-      <!-- 右栏：指标、结果与人工确认、导出、工作流执行轨迹 -->
+      <!-- 右栏：实时运行进度、待处理分诊、原文对照、任务裁决、可折叠技术轨迹 -->
       <section class="panel right-panel">
         <div class="panel-header">
-          <h2>2. 核验结果、人工确认与工作流轨迹</h2>
+          <h2>2. 核验结果与人工裁决工作区</h2>
           <div class="header-right-actions">
             <span id="unsavedBadge" class="tag tag-warning" hidden>有未保存修改</span>
             <div id="exportActions" class="export-group" hidden>
@@ -155,30 +155,70 @@
           </div>
         </div>
 
+        <!-- R06: 长耗时推理持续可见状态卡片 -->
+        <div id="runningPanel" class="running-panel" role="status" aria-live="polite" hidden>
+          <div class="running-head">
+            <div class="running-title-wrap">
+              <span class="spinner" aria-hidden="true"></span>
+              <strong id="runningTitle">正在执行 6 节点 AI 核验工作流...</strong>
+            </div>
+            <span class="tag tag-retrying" id="runningTimer">已等待 0s</span>
+          </div>
+          <div class="indeterminate-track" aria-hidden="true"><div class="indeterminate-bar"></div></div>
+          <div class="running-meta">
+            <div id="runningEngineLine"></div>
+            <div id="runningEtaLine"></div>
+            <div id="runningTimeoutLine" class="hint-text"></div>
+          </div>
+        </div>
+
+        <!-- R05: 后台分析完成但当前正在查看/编辑其他记录时的非侵入通知条 -->
+        <div id="bgResultNotice" class="bg-notice" role="status" aria-live="polite" hidden>
+          <span id="bgResultText">新分析已完成并已保存到历史记录。</span>
+          <div class="bg-notice-actions">
+            <button type="button" class="btn btn-sm btn-primary" id="viewBgResultBtn">查看最新结果</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="dismissBgResultBtn">稍后查看</button>
+          </div>
+        </div>
+
         <div id="emptyResultState" class="empty-state">
           <div class="empty-icon">📋</div>
           <h3>等待运行 AI 工作流</h3>
-          <p>选择左侧推理引擎（离线演示或本机 <strong>Qwen3-8B-Q4_K_M</strong>），点击「运行 6 节点 AI 核验工作流」，即可查看结构化任务、原文证据定位、人工确认裁决与节点数据轨迹。</p>
+          <p>选择左侧推理引擎（离线演示或本机 <strong>Qwen3-8B-Q4_K_M</strong>），点击「运行 6 节点 AI 核验工作流」，即可进入核验与人工裁决工作区。</p>
         </div>
 
         <div id="resultWorkspace" hidden>
-          <div class="metrics-grid" id="metricsGrid"></div>
-          <div id="statusBanner" class="status-banner"></div>
+          <div id="statusBanner" class="status-banner" aria-live="polite"></div>
 
+          <!-- R16: 任务优先分诊条（待裁决数 / 缺负责人数 / 仅看待处理 / 下一项跳转） -->
+          <div class="triage-bar" id="triageBar">
+            <div class="triage-counts" id="triageCounts"></div>
+            <div class="triage-controls">
+              <div class="segmented" role="group" aria-label="任务筛选">
+                <button type="button" class="seg-btn active" id="filterAllTasksBtn">全部任务</button>
+                <button type="button" class="seg-btn" id="filterPendingTasksBtn">仅看待处理</button>
+              </div>
+              <button type="button" class="btn btn-sm btn-accent" id="jumpNextPendingBtn">定位下一项待处理 ↓</button>
+            </div>
+          </div>
+
+          <!-- 原文对照区（R12: 区间精确高亮 + 自动滚动聚焦） -->
           <div class="source-preview-card">
             <div class="card-title-row">
               <h4>会议原文对照</h4>
-              <div>
+              <div class="source-tools">
+                <span class="hint-text" id="highlightStatusHint">点击任务行「定位证据」可自动滚动并高亮原句</span>
                 <button type="button" class="btn-link" id="highlightAllBtn">高亮全部证据</button>
-                <span class="hint-text" style="margin-left: 8px;">点击下方任务「定位证据」可单项聚焦</span>
+                <button type="button" class="btn-link" id="clearHighlightBtn">清除高亮</button>
               </div>
             </div>
-            <div id="sourceTextDisplay" class="source-text"></div>
+            <div id="sourceTextDisplay" class="source-text" tabindex="-1"></div>
           </div>
 
-          <div class="tasks-card">
+          <!-- 结构化任务清单与吸底人工确认栏 -->
+          <div class="tasks-card" id="tasksCard">
             <div class="card-title-row">
-              <h4>任务清单（契约字段：<code>owner</code> / <code>dueDate</code> / <code>priority</code> / <code>evidence</code>）</h4>
+              <h4>任务核验清单（契约字段：<code>owner</code> / <code>dueDate</code> / <code>priority</code> / <code>evidence</code>）</h4>
               <button type="button" class="btn btn-sm btn-ghost" id="addTaskRowBtn">+ 手动新增任务</button>
             </div>
             <div class="table-wrap">
@@ -197,21 +237,27 @@
               </table>
             </div>
 
-            <div class="human-confirm-bar">
-              <input id="reviewerNote" type="text" placeholder="人工确认备注（可选，例如：导师已拍板由小王负责原型，截止周一）" />
-              <button type="button" class="btn btn-accent" id="confirmBtn">人工确认并保存结果</button>
+            <div class="sticky-confirm-wrap">
+              <div class="human-confirm-bar">
+                <input id="reviewerNote" type="text" placeholder="人工确认备注（可选，例如：导师已拍板由小王负责原型，截止周一）" />
+                <button type="button" class="btn btn-accent" id="confirmBtn">人工确认并保存结果</button>
+              </div>
+              <div class="inline-error" id="confirmWarning" role="alert" hidden style="margin-top: 8px;"></div>
+              <div class="inline-success" id="confirmFeedback" role="status" hidden></div>
             </div>
-            <div class="inline-error" id="confirmWarning" hidden style="margin-top: 10px;"></div>
-            <div class="inline-success" id="confirmFeedback" hidden></div>
           </div>
 
-          <div class="trace-card">
-            <div class="card-title-row">
-              <h4>AI 工作流执行轨迹（Trace，可展开查看节点数据传递）</h4>
+          <!-- R16: 可展开技术详情区（质量指标 + 6 节点执行轨迹，答辩演示可一键展开） -->
+          <details id="techDetailsBox" class="tech-details-box">
+            <summary class="tech-details-summary">
+              <span>🔍 工作流执行轨迹与质量指标（Trace &amp; Metrics）</span>
               <span class="hint-text" id="traceSummaryHint"></span>
+            </summary>
+            <div class="tech-details-body">
+              <div class="metrics-grid" id="metricsGrid"></div>
+              <ol id="traceTimeline" class="trace-timeline"></ol>
             </div>
-            <ol id="traceTimeline" class="trace-timeline"></ol>
-          </div>
+          </details>
         </div>
       </section>
     </div>
@@ -274,7 +320,16 @@
     </div>
   </main>
 
-  <div id="toast" class="toast" hidden></div>
+  <!-- R04: 统一未保存离开与删除确认对话框 -->
+  <dialog id="guardDialog" class="guard-dialog">
+    <div class="guard-dialog-content">
+      <h3 id="guardDialogTitle">确认操作</h3>
+      <p id="guardDialogBody"></p>
+      <div class="guard-dialog-actions" id="guardDialogActions"></div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module" src="/app.js"></script>
 </body>

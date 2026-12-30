@@ -63,7 +63,7 @@ lab-minutes-demo/
 | `owner` | `string \| null` | 负责人姓名；**严禁改名为 `assignee`**；原文未明确时必须为 `null` |
 | `dueDate` | `string \| null` | 截止日期/时间表述；原文未明确时必须为 `null` |
 | `priority` | `"P0" \| "P1" \| "P2"` | 任务优先级（CR-01 新增，默认 `P1`） |
-| `evidence` | `string` | 必须为会议原文的精确连续子串，用于证据匹配核验 |
+| `evidence` | `string` | AI 提取项必须为会议原文精确子串（多句冲突用带空格的 `" / "` 拼接）；人工新增任务允许为空（明确不绑定原句），若绑定则必须精确命中原文 |
 | `status` | `string` | `verified` / `needs_owner` / `conflict` / `manual_confirmed` |
 | `conflictNote` | `string \| null` | 当同一任务存在矛盾分工或矛盾截止日期时记录双方原话 |
 | `conflictTypes` | `string[]` | 冲突类型列表（`["owner"]` / `["dueDate"]` / `["owner","dueDate"]`），用于逐项核验人工裁决 |

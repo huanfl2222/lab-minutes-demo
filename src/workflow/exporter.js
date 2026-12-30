@@ -84,9 +84,21 @@ export function exportRunToMarkdown(record) {
   return `${lines.join('\n')}\n`;
 }
 
-function csvCell(val) {
+/**
+ * CSV 公式注入防护（R11）：对以 =、+、-、@ 或前导控制字符开头的不可信文本加单引号转义，保留引号转义与 UTF-8 BOM
+ */
+export function sanitizeCsvFormula(val) {
   const str = String(val ?? '');
-  return `"${str.replaceAll('"', '""')}"`;
+  if (!str) return '';
+  if (/^[\t\r\n]/.test(str) || /^[=+\-@]/.test(str.replace(/^[\u0000-\u0020]+/, ''))) {
+    return `'${str}`;
+  }
+  return str;
+}
+
+function csvCell(val) {
+  const safe = sanitizeCsvFormula(val);
+  return `"${safe.replaceAll('"', '""')}"`;
 }
 
 export function exportRunToCsv(record) {

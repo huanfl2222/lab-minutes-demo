@@ -1,3 +1,14 @@
+import {
+  splitSourceSentences,
+  computeHighlightRanges,
+  normalizeTaskForEditor,
+  isTaskPending,
+  computeTriageSummary,
+  findNextPendingTaskId,
+  resolveEffectiveEngineInfo,
+  createAsyncGuard
+} from './uiState.js';
+
 const PRESETS = [
   {
     name: '1. 正常输入',
@@ -84,8 +95,18 @@ const MODE_LABELS = {
 };
 
 let currentRun = null;
+let latestHealth = null;
 let hasUnsavedChanges = false;
+let filterPendingOnly = false;
+let pendingBgRun = null;
+let runningTimerId = null;
 let toastTimer = null;
+let lastHighlightKey = '';
+let lastHighlightIdx = -1;
+let lastJumpedTaskId = null;
+let isComposingInput = false;
+let activeEditingTaskId = null;
+const asyncGuard = createAsyncGuard();
 
 const el = {
   healthPills: document.getElementById('healthPills'),
@@ -119,21 +140,44 @@ const el = {
   downloadMdLink: document.getElementById('downloadMdLink'),
   downloadCsvLink: document.getElementById('downloadCsvLink'),
   runIdBadge: document.getElementById('runIdBadge'),
+  runningPanel: document.getElementById('runningPanel'),
+  runningTitle: document.getElementById('runningTitle'),
+  runningTimer: document.getElementById('runningTimer'),
+  runningEngineLine: document.getElementById('runningEngineLine'),
+  runningEtaLine: document.getElementById('runningEtaLine'),
+  runningTimeoutLine: document.getElementById('runningTimeoutLine'),
+  bgResultNotice: document.getElementById('bgResultNotice'),
+  bgResultText: document.getElementById('bgResultText'),
+  viewBgResultBtn: document.getElementById('viewBgResultBtn'),
+  dismissBgResultBtn: document.getElementById('dismissBgResultBtn'),
   emptyResultState: document.getElementById('emptyResultState'),
   resultWorkspace: document.getElementById('resultWorkspace'),
-  metricsGrid: document.getElementById('metricsGrid'),
   statusBanner: document.getElementById('statusBanner'),
+  triageBar: document.getElementById('triageBar'),
+  triageCounts: document.getElementById('triageCounts'),
+  filterAllTasksBtn: document.getElementById('filterAllTasksBtn'),
+  filterPendingTasksBtn: document.getElementById('filterPendingTasksBtn'),
+  jumpNextPendingBtn: document.getElementById('jumpNextPendingBtn'),
+  highlightStatusHint: document.getElementById('highlightStatusHint'),
   highlightAllBtn: document.getElementById('highlightAllBtn'),
+  clearHighlightBtn: document.getElementById('clearHighlightBtn'),
   sourceTextDisplay: document.getElementById('sourceTextDisplay'),
+  tasksCard: document.getElementById('tasksCard'),
   tasksTableBody: document.getElementById('tasksTableBody'),
   addTaskRowBtn: document.getElementById('addTaskRowBtn'),
   reviewerNote: document.getElementById('reviewerNote'),
   confirmBtn: document.getElementById('confirmBtn'),
   confirmWarning: document.getElementById('confirmWarning'),
   confirmFeedback: document.getElementById('confirmFeedback'),
+  techDetailsBox: document.getElementById('techDetailsBox'),
+  metricsGrid: document.getElementById('metricsGrid'),
   traceTimeline: document.getElementById('traceTimeline'),
   traceSummaryHint: document.getElementById('traceSummaryHint'),
   promptsCatalog: document.getElementById('promptsCatalog'),
+  guardDialog: document.getElementById('guardDialog'),
+  guardDialogTitle: document.getElementById('guardDialogTitle'),
+  guardDialogBody: document.getElementById('guardDialogBody'),
+  guardDialogActions: document.getElementById('guardDialogActions'),
   toast: document.getElementById('toast')
 };
 
@@ -145,14 +189,12 @@ function escapeHtml(str) {
     .replaceAll('"', '&quot;');
 }
 
-function splitSourceSentences(rawText) {
-  const matches = String(rawText || '').match(/[^。！？；\n]+[。！？；]?/g) || [];
-  return matches.map((s) => s.trim()).filter(Boolean);
-}
-
 function setDirty(dirty) {
   hasUnsavedChanges = Boolean(dirty);
   el.unsavedBadge.hidden = !hasUnsavedChanges;
+  if (hasUnsavedChanges) {
+    asyncGuard.markEdited();
+  }
 }
 
 function showToast(msg) {
@@ -162,6 +204,72 @@ function showToast(msg) {
   toastTimer = setTimeout(() => {
     el.toast.hidden = true;
   }, 3000);
+}
+
+// R04: 页面关闭前拦截未保存编辑
+window.addEventListener('beforeunload', (e) => {
+  if (hasUnsavedChanges) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+// R04: 统一弹窗确认工具（支持保存并继续 / 放弃修改 / 取消，以及删除确认）
+function openGuardDialog({ title, body, buttons }) {
+  return new Promise((resolve) => {
+    if (!el.guardDialog || typeof el.guardDialog.showModal !== 'function') {
+      resolve(window.confirm(`${title}\n\n${body}`) ? buttons[0].value : 'cancel');
+      return;
+    }
+    el.guardDialogTitle.textContent = title;
+    el.guardDialogBody.textContent = body;
+    el.guardDialogActions.innerHTML = '';
+
+    const finish = (val) => {
+      if (el.guardDialog.open) el.guardDialog.close();
+      resolve(val);
+    };
+
+    for (const btnCfg of buttons) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `btn btn-sm ${btnCfg.className || 'btn-ghost'}`;
+      btn.textContent = btnCfg.label;
+      btn.addEventListener('click', () => finish(btnCfg.value));
+      el.guardDialogActions.appendChild(btn);
+    }
+
+    const onCancel = (e) => {
+      e.preventDefault();
+      el.guardDialog.removeEventListener('cancel', onCancel);
+      finish('cancel');
+    };
+    el.guardDialog.addEventListener('cancel', onCancel, { once: true });
+    el.guardDialog.showModal();
+  });
+}
+
+async function confirmLeaveUnsaved(actionDesc) {
+  if (!hasUnsavedChanges || !currentRun) return true;
+  const choice = await openGuardDialog({
+    title: '当前有未保存的人工核验修改',
+    body: `您即将${actionDesc}，但当前记录「${currentRun.title}」的表格或备注修改尚未保存。请选择处理方式：`,
+    buttons: [
+      { label: '保存并继续', value: 'save', className: 'btn-primary' },
+      { label: '放弃修改并继续', value: 'discard', className: 'btn-danger-icon' },
+      { label: '取消留在此页', value: 'cancel', className: 'btn-ghost' }
+    ]
+  });
+  if (choice === 'cancel') return false;
+  if (choice === 'discard') {
+    // CR09: 放弃修改时立即从 currentRun 恢复已保存内容，避免后续请求失败时 DOM 残留未保存数据
+    renderRunResult(currentRun);
+    return true;
+  }
+  if (choice === 'save') {
+    return await performSaveConfirmation();
+  }
+  return false;
 }
 
 document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -241,6 +349,7 @@ async function loadHealth() {
   try {
     const res = await fetch('/api/health');
     const data = await res.json();
+    latestHealth = data;
     const isReal = data.mode === 'local-llm' || data.mode === 'live-llm';
     el.healthPills.innerHTML = `
       <span class="pill ${isReal ? 'pill-live' : 'pill-neutral'}">
@@ -344,7 +453,7 @@ async function loadHistory() {
         const active = currentRun && currentRun.id === r.id ? 'active' : '';
         const timeStr = new Date(r.createdAt).toLocaleString('zh-CN', { hour12: false });
         return `
-          <div class="history-item ${active}" data-run-id="${escapeHtml(r.id)}">
+          <div class="history-item ${active}" data-run-id="${escapeHtml(r.id)}" data-run-title="${escapeHtml(r.title)}">
             <div class="history-top">
               <span>${escapeHtml(r.title)}</span>
               <span class="tag tag-${escapeHtml(r.status)}">${escapeHtml(STATUS_LABELS[r.status] || r.status)}</span>
@@ -353,7 +462,7 @@ async function loadHistory() {
               <div class="history-meta">
                 ${timeStr} · ${escapeHtml(r.model || r.mode)} · ${r.tasks.length} 项
               </div>
-              <button type="button" class="btn-danger-icon js-del-run" data-del-id="${escapeHtml(r.id)}" title="删除此条记录">删除</button>
+              <button type="button" class="btn-danger-icon js-del-run" data-del-id="${escapeHtml(r.id)}" data-del-title="${escapeHtml(r.title)}" title="删除此条记录">删除</button>
             </div>
           </div>
         `;
@@ -364,11 +473,33 @@ async function loadHistory() {
       item.addEventListener('click', async (e) => {
         if (e.target.closest('.js-del-run')) return;
         const id = item.dataset.runId;
+        if (currentRun && currentRun.id === id) return;
+
+        // R04: 切换历史记录前拦截未保存编辑
+        const okToLeave = await confirmLeaveUnsaved(`切换到历史记录「${item.dataset.runTitle}」`);
+        if (!okToLeave) return;
+
+        // R05 & CR01: 同时校验请求序号与编辑版本；若加载期间发生新编辑则保留工作区并提示
+        const token = asyncGuard.beginHistoryLoad();
         const resp = await fetch(`/api/runs/${encodeURIComponent(id)}`);
+        if (!asyncGuard.canApplyHistoryLoad(token)) {
+          if (hasUnsavedChanges) {
+            showToast('检测到您在加载期间修改了当前记录，已取消切换以保护编辑');
+          }
+          return;
+        }
         if (resp.ok) {
           const record = await resp.json();
+          if (!asyncGuard.canApplyHistoryLoad(token)) {
+            if (hasUnsavedChanges) {
+              showToast('检测到您在加载期间修改了当前记录，已取消切换以保护编辑');
+            }
+            return;
+          }
           renderRunResult(record);
           loadHistory();
+        } else {
+          showToast('加载该历史记录失败');
         }
       });
     });
@@ -377,10 +508,27 @@ async function loadHistory() {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const id = btn.dataset.delId;
+        const title = btn.dataset.delTitle || id;
+        const isCurrent = Boolean(currentRun && currentRun.id === id);
+
+        // R04: 删除前强制确认（若是当前正在编辑的记录额外提醒）
+        const choice = await openGuardDialog({
+          title: '确认删除历史记录',
+          body: isCurrent && hasUnsavedChanges
+            ? `记录「${title}」当前仍有未保存的核验修改，删除后将永久丢失且无法恢复，确定删除吗？`
+            : `确定永久删除历史记录「${title}」吗？删除后无法恢复。`,
+          buttons: [
+            { label: '确认删除', value: 'delete', className: 'btn-danger-icon' },
+            { label: '取消', value: 'cancel', className: 'btn-ghost' }
+          ]
+        });
+        if (choice !== 'delete') return;
+
         const resp = await fetch(`/api/runs/${encodeURIComponent(id)}`, { method: 'DELETE' });
         if (resp.ok) {
           if (currentRun && currentRun.id === id) {
             currentRun = null;
+            asyncGuard.markViewChanged(null);
             setDirty(false);
             el.resultWorkspace.hidden = true;
             el.emptyResultState.hidden = false;
@@ -398,29 +546,104 @@ async function loadHistory() {
 }
 
 /**
- * 仅按带空格分隔符 " / " 拆段高亮，避免把日期如 2026/12/25 误拆
+ * R12: 区间计算 + DOM 节点一次性渲染高亮，支持平滑滚动与重复匹配循环切换
  */
-function renderSourceWithHighlight(rawText, evidences = []) {
-  const list = Array.isArray(evidences) ? evidences : evidences ? [evidences] : [];
-  const segments = list
-    .flatMap((ev) => String(ev || '').split(/\s+\/\s+/))
-    .map((s) => s.trim())
-    .filter(Boolean);
+function renderSourceWithHighlight(rawText, evidences = [], { focusCycleKey = null } = {}) {
+  const source = String(rawText || '');
+  const ranges = computeHighlightRanges(source, evidences);
 
-  if (segments.length === 0) {
-    el.sourceTextDisplay.textContent = rawText;
+  el.sourceTextDisplay.textContent = '';
+  if (ranges.length === 0) {
+    el.sourceTextDisplay.textContent = source;
+    lastHighlightKey = '';
+    lastHighlightIdx = -1;
+    el.highlightStatusHint.textContent = '点击任务行「定位证据」可自动滚动并高亮原句';
     return;
   }
 
-  let html = escapeHtml(rawText);
-  const uniqueSegs = [...new Set(segments)].sort((a, b) => b.length - a.length);
-  for (const seg of uniqueSegs) {
-    const escapedSeg = escapeHtml(seg);
-    if (escapedSeg) {
-      html = html.replace(escapedSeg, `<mark class="ev-highlight">${escapedSeg}</mark>`);
+  let activeIdx = 0;
+  if (focusCycleKey) {
+    if (focusCycleKey === lastHighlightKey) {
+      activeIdx = (lastHighlightIdx + 1) % ranges.length;
+    } else {
+      activeIdx = 0;
     }
+    lastHighlightKey = focusCycleKey;
+    lastHighlightIdx = activeIdx;
+  } else {
+    lastHighlightKey = '';
+    lastHighlightIdx = -1;
   }
-  el.sourceTextDisplay.innerHTML = html;
+
+  const frag = document.createDocumentFragment();
+  let cursor = 0;
+  let activeMark = null;
+
+  ranges.forEach((r, idx) => {
+    if (r.start > cursor) {
+      frag.appendChild(document.createTextNode(source.slice(cursor, r.start)));
+    }
+    const mark = document.createElement('mark');
+    mark.className = idx === activeIdx && focusCycleKey ? 'ev-highlight ev-active' : 'ev-highlight';
+    mark.textContent = r.text;
+    if (idx === activeIdx && focusCycleKey) {
+      activeMark = mark;
+    }
+    frag.appendChild(mark);
+    cursor = r.end;
+  });
+
+  if (cursor < source.length) {
+    frag.appendChild(document.createTextNode(source.slice(cursor)));
+  }
+
+  el.sourceTextDisplay.appendChild(frag);
+
+  if (activeMark) {
+    activeMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.highlightStatusHint.textContent =
+      ranges.length > 1
+        ? `已定位第 ${activeIdx + 1}/${ranges.length} 处匹配（再次点击可切换下一处）`
+        : '已滚动定位到对应原文证据';
+  } else {
+    el.highlightStatusHint.textContent = `已高亮全部 ${ranges.length} 处原文证据`;
+  }
+}
+
+function updateTriageBar({ reapplyFilter = true } = {}) {
+  const tasks = collectEditedTasks();
+  const s = computeTriageSummary(tasks);
+  el.triageCounts.innerHTML = `
+    <span class="tag ${s.conflictCount > 0 ? 'tag-conflict' : 'tag-verified'}">待裁决冲突：${s.conflictCount} 项</span>
+    <span class="tag ${s.missingOwnerCount > 0 ? 'tag-needs_owner' : 'tag-verified'}">缺负责人：${s.missingOwnerCount} 项</span>
+    <span class="tag tag-verified">已明确/确认：${s.doneCount} 项</span>
+  `;
+  el.filterPendingTasksBtn.textContent = `仅看待处理 (${s.pendingCount})`;
+  el.jumpNextPendingBtn.disabled = s.pendingCount === 0;
+  if (reapplyFilter) {
+    applyRowFilter();
+  }
+}
+
+function applyRowFilter() {
+  const rows = Array.from(el.tasksTableBody.querySelectorAll('tr[data-task-id]'));
+  let visibleCount = 0;
+  for (const tr of rows) {
+    const task = readRowToTask(tr, 0);
+    // CR03: 正在输入或中文组合输入中的行始终保持可见，避免首字符输入后行消失失焦
+    const isActivelyEditing = activeEditingTaskId && tr.dataset.taskId === activeEditingTaskId;
+    const show = !filterPendingOnly || isTaskPending(task) || isActivelyEditing;
+    tr.hidden = !show;
+    if (show) visibleCount += 1;
+  }
+  const existingNotice = el.tasksTableBody.querySelector('tr.filter-empty-row');
+  if (existingNotice) existingNotice.remove();
+  if (rows.length > 0 && visibleCount === 0 && filterPendingOnly) {
+    const tr = document.createElement('tr');
+    tr.className = 'filter-empty-row';
+    tr.innerHTML = `<td colspan="6" class="empty-hint">🎉 当前已无待处理项！可点击「全部任务」查看完整清单，或点击下方保存。</td>`;
+    el.tasksTableBody.appendChild(tr);
+  }
 }
 
 function renderTaskRows(tasks, rawText) {
@@ -430,24 +653,26 @@ function renderTaskRows(tasks, rawText) {
         <td colspan="6" class="empty-hint">暂无待办任务（如原文遗漏或处于人工回退模式，可点击右上角「+ 手动新增任务」补充）</td>
       </tr>
     `;
+    updateTriageBar();
     return;
   }
 
   const sourceSentences = splitSourceSentences(rawText);
 
   el.tasksTableBody.innerHTML = tasks
-    .map((t, idx) => {
-      const conflictTypes = Array.isArray(t.conflictTypes) ? t.conflictTypes : [];
+    .map((rawTask, idx) => {
+      const t = normalizeTaskForEditor(rawTask);
+      const conflictTypes = t.conflictTypes;
       const hasOwnerConflict = conflictTypes.includes('owner');
       const hasDueConflict = conflictTypes.includes('dueDate');
       const missingOwnerClass = !t.owner ? 'missing-owner' : '';
       const missingDueClass = hasDueConflict && !t.dueDate && !t.noDueDateConfirmed ? 'missing-owner' : '';
       const statusLabel = STATUS_LABELS[t.status] || t.status;
-      const prio = ['P0', 'P1', 'P2'].includes(t.priority) ? t.priority : 'P1';
       const conflictHtml = t.conflictNote
         ? `<div class="conflict-box">⚠️ ${escapeHtml(t.conflictNote)}</div>`
         : '';
 
+      // R02: 已裁决暂不设截止日的任务持久保留 noDueDateConfirmed，并提供明确撤销入口
       const dueResolveHtml = hasDueConflict
         ? `
           <label class="due-resolve-check">
@@ -456,7 +681,12 @@ function renderTaskRows(tasks, rawText) {
           </label>
         `
         : t.noDueDateConfirmed
-          ? `<div class="hint-text" style="margin-top:4px;">已裁决：暂不设截止日</div>`
+          ? `
+            <div class="no-due-badge-row">
+              <span>已裁决：暂不设截止日</span>
+              <button type="button" class="btn-link js-revoke-no-due" style="font-size:11px;">撤销</button>
+            </div>
+          `
           : '';
 
       const evidenceCellHtml = t.isManualNew
@@ -483,20 +713,21 @@ function renderTaskRows(tasks, rawText) {
         <tr
           data-row-idx="${idx}"
           data-task-id="${escapeHtml(t.id)}"
-          data-status="${escapeHtml(t.status || 'needs_owner')}"
+          data-status="${escapeHtml(t.status)}"
           data-conflict-note="${escapeHtml(t.conflictNote || '')}"
           data-conflict-types="${escapeHtml(JSON.stringify(conflictTypes))}"
+          data-no-due-confirmed="${t.noDueDateConfirmed ? '1' : '0'}"
           data-manual-new="${t.isManualNew ? '1' : '0'}"
         >
           <td>
             <select class="cell-input priority-select js-priority">
-              <option value="P0" ${prio === 'P0' ? 'selected' : ''}>P0</option>
-              <option value="P1" ${prio === 'P1' ? 'selected' : ''}>P1</option>
-              <option value="P2" ${prio === 'P2' ? 'selected' : ''}>P2</option>
+              <option value="P0" ${t.priority === 'P0' ? 'selected' : ''}>P0</option>
+              <option value="P1" ${t.priority === 'P1' ? 'selected' : ''}>P1</option>
+              <option value="P2" ${t.priority === 'P2' ? 'selected' : ''}>P2</option>
             </select>
           </td>
           <td>
-            <input class="cell-input js-title" type="text" value="${escapeHtml(t.title)}" placeholder="请输入任务描述" />
+            <input class="cell-input js-title" type="text" value="${escapeHtml(t.title)}" placeholder="请输入任务描述（必填）" />
           </td>
           <td>
             <input
@@ -511,7 +742,7 @@ function renderTaskRows(tasks, rawText) {
               class="cell-input js-due ${missingDueClass}"
               type="text"
               value="${escapeHtml(t.dueDate ?? '')}"
-              placeholder="${hasDueConflict ? '冲突待裁决' : '未明确'}"
+              placeholder="${hasDueConflict ? '冲突待裁决' : t.noDueDateConfirmed ? '已裁决暂不设日期' : '未明确'}"
             />
             ${dueResolveHtml}
           </td>
@@ -520,7 +751,7 @@ function renderTaskRows(tasks, rawText) {
           </td>
           <td>
             <div class="status-cell">
-              <span class="tag tag-${escapeHtml(t.status || 'needs_owner')}">${escapeHtml(statusLabel)}</span>
+              <span class="tag tag-${escapeHtml(t.status)}">${escapeHtml(statusLabel)}</span>
               <button type="button" class="btn-danger-icon js-remove-row">移除</button>
             </div>
           </td>
@@ -531,7 +762,9 @@ function renderTaskRows(tasks, rawText) {
 
   el.tasksTableBody.querySelectorAll('.locate-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      renderSourceWithHighlight(rawText, [btn.dataset.ev]);
+      const tr = btn.closest('tr');
+      const key = `${tr?.dataset.taskId || ''}:${btn.dataset.ev}`;
+      renderSourceWithHighlight(rawText, [btn.dataset.ev], { focusCycleKey: key });
     });
   });
 
@@ -540,20 +773,49 @@ function renderTaskRows(tasks, rawText) {
       const tr = sel.closest('tr');
       const hidden = tr?.querySelector('.js-evidence');
       if (hidden) hidden.value = sel.value;
-      renderSourceWithHighlight(rawText, sel.value ? [sel.value] : []);
+      renderSourceWithHighlight(rawText, sel.value ? [sel.value] : [], {
+        focusCycleKey: sel.value ? `manual:${sel.value}` : null
+      });
       setDirty(true);
     });
   });
 
   el.tasksTableBody.querySelectorAll('.js-title, .js-priority').forEach((input) => {
-    input.addEventListener('input', () => setDirty(true));
+    input.addEventListener('input', () => {
+      input.closest('tr')?.classList.remove('row-error-flash');
+      setDirty(true);
+    });
     input.addEventListener('change', () => setDirty(true));
+  });
+
+  // CR03: 追踪焦点与中文输入法组合状态，仅在离开该行后重算筛选隐藏，绝不打断输入
+  el.tasksTableBody.querySelectorAll('tr[data-task-id]').forEach((tr) => {
+    tr.addEventListener('focusin', () => {
+      activeEditingTaskId = tr.dataset.taskId || null;
+    });
+    tr.addEventListener('compositionstart', () => {
+      isComposingInput = true;
+    });
+    tr.addEventListener('compositionend', () => {
+      isComposingInput = false;
+    });
+    tr.addEventListener('focusout', (e) => {
+      const nextTarget = e.relatedTarget;
+      if (nextTarget && tr.contains(nextTarget)) return;
+      if (activeEditingTaskId === tr.dataset.taskId) {
+        activeEditingTaskId = null;
+      }
+      if (!isComposingInput) {
+        applyRowFilter();
+      }
+    });
   });
 
   el.tasksTableBody.querySelectorAll('.js-owner').forEach((input) => {
     input.addEventListener('input', () => {
       input.classList.toggle('missing-owner', !input.value.trim());
       setDirty(true);
+      updateTriageBar({ reapplyFilter: false });
     });
   });
 
@@ -561,13 +823,18 @@ function renderTaskRows(tasks, rawText) {
     input.addEventListener('input', () => {
       const tr = input.closest('tr');
       const noDueCheck = tr?.querySelector('.js-no-due-confirm');
-      if (input.value.trim() && noDueCheck) {
-        noDueCheck.checked = false;
+      if (input.value.trim()) {
+        if (noDueCheck) noDueCheck.checked = false;
+        if (tr) tr.dataset.noDueConfirmed = '0';
+        const badgeRow = tr?.querySelector('.no-due-badge-row');
+        if (badgeRow) badgeRow.remove();
       }
       const types = JSON.parse(tr?.dataset.conflictTypes || '[]');
-      const stillNeedsDue = types.includes('dueDate') && !input.value.trim() && !(noDueCheck && noDueCheck.checked);
+      const isNoDue = tr?.dataset.noDueConfirmed === '1';
+      const stillNeedsDue = types.includes('dueDate') && !input.value.trim() && !isNoDue;
       input.classList.toggle('missing-owner', stillNeedsDue);
       setDirty(true);
+      updateTriageBar({ reapplyFilter: false });
     });
   });
 
@@ -575,6 +842,7 @@ function renderTaskRows(tasks, rawText) {
     chk.addEventListener('change', () => {
       const tr = chk.closest('tr');
       const dueInput = tr?.querySelector('.js-due');
+      if (tr) tr.dataset.noDueConfirmed = chk.checked ? '1' : '0';
       if (chk.checked && dueInput) {
         dueInput.value = '';
         dueInput.classList.remove('missing-owner');
@@ -582,23 +850,90 @@ function renderTaskRows(tasks, rawText) {
         dueInput.classList.add('missing-owner');
       }
       setDirty(true);
+      updateTriageBar({ reapplyFilter: false });
+    });
+  });
+
+  el.tasksTableBody.querySelectorAll('.js-revoke-no-due').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tr = btn.closest('tr');
+      if (tr) tr.dataset.noDueConfirmed = '0';
+      btn.closest('.no-due-badge-row')?.remove();
+      const dueInput = tr?.querySelector('.js-due');
+      if (dueInput) dueInput.placeholder = '未明确';
+      setDirty(true);
+      showToast('已撤销「暂不设截止日」裁决，请记得保存');
     });
   });
 
   el.tasksTableBody.querySelectorAll('.js-remove-row').forEach((btn) => {
     btn.addEventListener('click', () => {
-      btn.closest('tr')?.remove();
+      const tr = btn.closest('tr');
+      if (tr && tr.dataset.taskId === lastJumpedTaskId) {
+        lastJumpedTaskId = null;
+      }
+      tr?.remove();
       setDirty(true);
       if (el.tasksTableBody.querySelectorAll('tr[data-task-id]').length === 0) {
         renderTaskRows([], rawText);
+      } else {
+        updateTriageBar();
       }
     });
   });
+
+  updateTriageBar();
+}
+
+function readRowToTask(tr, idx) {
+  let conflictTypes = [];
+  try {
+    conflictTypes = JSON.parse(tr.dataset.conflictTypes || '[]');
+  } catch {
+    conflictTypes = [];
+  }
+  const noDueCheck = tr.querySelector('.js-no-due-confirm');
+  const dueVal = tr.querySelector('.js-due').value.trim() || null;
+  // R02: 没有复选框时继承 data-no-due-confirmed 原值；填写了新日期时明确撤销为 false
+  const noDueConfirmed = dueVal
+    ? false
+    : noDueCheck
+      ? Boolean(noDueCheck.checked)
+      : tr.dataset.noDueConfirmed === '1';
+
+  const evSelect = tr.querySelector('.js-evidence-select');
+  const evVal = evSelect ? evSelect.value.trim() : tr.querySelector('.js-evidence').value.trim();
+
+  return {
+    id: tr.dataset.taskId || `task-${idx + 1}`,
+    priority: tr.querySelector('.js-priority').value || 'P1',
+    title: tr.querySelector('.js-title').value.trim(),
+    owner: tr.querySelector('.js-owner').value.trim() || null,
+    dueDate: dueVal,
+    evidence: evVal,
+    status: tr.dataset.status || 'needs_owner',
+    conflictNote: tr.dataset.conflictNote || null,
+    conflictTypes,
+    noDueDateConfirmed: noDueConfirmed,
+    isManualNew: tr.dataset.manualNew === '1'
+  };
+}
+
+function collectEditedTasks() {
+  const rows = Array.from(el.tasksTableBody.querySelectorAll('tr[data-task-id]'));
+  return rows.map((tr, idx) => readRowToTask(tr, idx));
 }
 
 function renderRunResult(record) {
   currentRun = record;
+  lastJumpedTaskId = null;
+  activeEditingTaskId = null;
+  asyncGuard.markViewChanged(record.id);
   setDirty(false);
+  filterPendingOnly = false;
+  el.filterAllTasksBtn.classList.add('active');
+  el.filterPendingTasksBtn.classList.remove('active');
+
   el.emptyResultState.hidden = true;
   el.resultWorkspace.hidden = false;
   el.exportActions.hidden = false;
@@ -664,7 +999,11 @@ function renderRunResult(record) {
   renderSourceWithHighlight(record.rawText, []);
   renderTaskRows(record.tasks || [], record.rawText);
 
-  el.traceSummaryHint.textContent = `共记录 ${record.trace.length} 个执行步骤 · 引擎：${record.mode} (${record.model || '-'})`;
+  // R16: 有自动修正、超时重试或异常回退时自动展开技术详情，否则默认收起聚焦人工核验
+  const shouldOpenTech = (m.repairAttempts || 0) > 0 || (m.timeoutRetries || 0) > 0 || record.status === 'manual_fallback';
+  el.techDetailsBox.open = shouldOpenTech;
+
+  el.traceSummaryHint.textContent = `${record.trace.length} 步 · ${record.mode} (${record.model || '-'}) · ${m.totalDurationMs || 0} ms`;
   el.traceTimeline.innerHTML = record.trace
     .map((step, idx) => {
       const typeLabel = NODE_TYPE_LABELS[step.type] || step.type;
@@ -698,18 +1037,111 @@ function renderRunResult(record) {
     .join('');
 }
 
+// R06: 启动/停止长耗时分析状态面板
+function showRunningPanel(selectedEngine) {
+  const info = resolveEffectiveEngineInfo(selectedEngine, latestHealth);
+  el.runningTitle.textContent = info.isSlow
+    ? '正在执行 6 节点 AI 核验流水线（实时等待模型响应）...'
+    : '正在执行 6 节点核验工作流...';
+  el.runningEngineLine.textContent = `实际执行引擎：${info.label}`;
+  el.runningEtaLine.textContent = `预计耗时：${info.expectedRange}`;
+  el.runningTimeoutLine.textContent = info.timeoutNote;
+  el.runningTimer.textContent = '已等待 0s';
+  el.runningPanel.hidden = false;
+
+  const startedAt = Date.now();
+  if (runningTimerId) clearInterval(runningTimerId);
+  runningTimerId = setInterval(() => {
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    el.runningTimer.textContent = `已等待 ${sec}s`;
+  }, 500);
+}
+
+function hideRunningPanel() {
+  if (runningTimerId) {
+    clearInterval(runningTimerId);
+    runningTimerId = null;
+  }
+  el.runningPanel.hidden = true;
+}
+
+el.viewBgResultBtn.addEventListener('click', async () => {
+  if (!pendingBgRun) return;
+  const ok = await confirmLeaveUnsaved(`切换到最新分析结果「${pendingBgRun.title}」`);
+  if (!ok) return;
+  const target = pendingBgRun;
+  pendingBgRun = null;
+  el.bgResultNotice.hidden = true;
+  renderRunResult(target);
+  loadHistory();
+});
+
+el.dismissBgResultBtn.addEventListener('click', () => {
+  pendingBgRun = null;
+  el.bgResultNotice.hidden = true;
+});
+
+el.filterAllTasksBtn.addEventListener('click', () => {
+  filterPendingOnly = false;
+  el.filterAllTasksBtn.classList.add('active');
+  el.filterPendingTasksBtn.classList.remove('active');
+  applyRowFilter();
+});
+
+el.filterPendingTasksBtn.addEventListener('click', () => {
+  filterPendingOnly = true;
+  el.filterPendingTasksBtn.classList.add('active');
+  el.filterAllTasksBtn.classList.remove('active');
+  applyRowFilter();
+});
+
+// R16 & CR05: 循环定位下一项待处理任务（记录上次定位 ID，支持遍历所有待处理项）
+el.jumpNextPendingBtn.addEventListener('click', () => {
+  const tasks = collectEditedTasks();
+  const nextId = findNextPendingTaskId(tasks, lastJumpedTaskId);
+  if (!nextId) {
+    showToast('当前已无待处理项');
+    return;
+  }
+  lastJumpedTaskId = nextId;
+  const rows = Array.from(el.tasksTableBody.querySelectorAll('tr[data-task-id]'));
+  const targetRow = rows.find((tr) => tr.dataset.taskId === nextId);
+  if (!targetRow) return;
+
+  targetRow.hidden = false;
+  targetRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  targetRow.classList.add('row-focus-pulse');
+  setTimeout(() => targetRow.classList.remove('row-focus-pulse'), 1400);
+
+  const task = readRowToTask(targetRow, 0);
+  const inputToFocus = !task.owner
+    ? targetRow.querySelector('.js-owner')
+    : targetRow.querySelector('.js-due');
+  inputToFocus?.focus();
+});
+
 el.highlightAllBtn.addEventListener('click', () => {
   if (!currentRun) return;
   const allEvidences = collectEditedTasks().map((t) => t.evidence).filter(Boolean);
   renderSourceWithHighlight(currentRun.rawText, allEvidences);
 });
 
+el.clearHighlightBtn.addEventListener('click', () => {
+  if (!currentRun) return;
+  renderSourceWithHighlight(currentRun.rawText, []);
+});
+
+el.reviewerNote.addEventListener('input', () => {
+  if (currentRun) setDirty(true);
+});
+
 function guardUnsavedBeforeExport(e) {
   if (!hasUnsavedChanges) return true;
   if (e) e.preventDefault();
   el.confirmWarning.textContent =
-    '⚠️ 您在任务表格中有尚未保存的编辑修改！请先点击「人工确认并保存结果」，再导出 Markdown / CSV 清单，避免导出旧版本数据。';
+    '⚠️ 您在任务表格或备注中有尚未保存的修改！请先点击「人工确认并保存结果」，再导出 Markdown / CSV 清单。';
   el.confirmWarning.hidden = false;
+  el.confirmWarning.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   showToast('请先保存当前编辑后再导出');
   return false;
 }
@@ -717,16 +1149,30 @@ function guardUnsavedBeforeExport(e) {
 el.downloadMdLink.addEventListener('click', (e) => guardUnsavedBeforeExport(e));
 el.downloadCsvLink.addEventListener('click', (e) => guardUnsavedBeforeExport(e));
 
+// R13: 复制 Markdown 前严格校验 HTTP 状态，避免把错误响应写入剪贴板
 el.copyMdBtn.addEventListener('click', async (e) => {
   if (!currentRun) return;
   if (!guardUnsavedBeforeExport(e)) return;
   try {
     const res = await fetch(`/api/runs/${encodeURIComponent(currentRun.id)}/export?format=md`);
+    if (!res.ok) {
+      let errMsg = `导出接口返回 HTTP ${res.status}`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.message) errMsg = errJson.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(errMsg);
+    }
     const md = await res.text();
+    if (!md.trim()) throw new Error('导出的 Markdown 内容为空');
     await navigator.clipboard.writeText(md);
     showToast('已复制 Markdown 任务清单到剪贴板');
-  } catch {
-    showToast('复制失败，请点击「下载 .md」获取');
+  } catch (err) {
+    el.confirmWarning.textContent = `复制失败：${err.message}`;
+    el.confirmWarning.hidden = false;
+    showToast(`复制失败：${err.message}`);
   }
 });
 
@@ -740,12 +1186,15 @@ el.analyzeForm.addEventListener('submit', async (e) => {
     return;
   }
 
+  // R04: 重新运行分析前检查当前记录是否有未保存修改
+  const okToProceed = await confirmLeaveUnsaved('开始新的会议纪要分析');
+  if (!okToProceed) return;
+
   const engine = el.engineSelect.value;
+  const analyzeToken = asyncGuard.beginAnalyze();
   el.submitBtn.disabled = true;
-  el.submitBtn.textContent =
-    engine === 'local-llm'
-      ? '正在调用本机 Qwen3-8B 执行 6 节点工作流...'
-      : '正在执行 6 节点 AI 工作流...';
+  el.submitBtn.textContent = '正在执行 6 节点核验工作流...';
+  showRunningPanel(engine);
 
   try {
     const res = await fetch('/api/analyze', {
@@ -768,13 +1217,26 @@ el.analyzeForm.addEventListener('submit', async (e) => {
     if (!res.ok) {
       throw new Error(data.message || '请求失败');
     }
-    renderRunResult(data);
+
     await loadHistory();
-    showToast(`工作流执行完成（${data.mode} / ${data.model || '-'}）`);
+
+    // R05: 若等待期间用户已切换或编辑了其他记录，不强制覆盖其工作区，改为弹出非侵入式查看提示
+    if (asyncGuard.shouldAutoRenderAnalyzeResult(analyzeToken)) {
+      pendingBgRun = null;
+      el.bgResultNotice.hidden = true;
+      renderRunResult(data);
+      showToast(`工作流执行完成（${data.mode} / ${data.model || '-'}）`);
+    } else {
+      pendingBgRun = data;
+      el.bgResultText.textContent = `后台分析「${data.title}」已完成并保存到历史记录（当前工作区未被覆盖）。`;
+      el.bgResultNotice.hidden = false;
+      showToast('后台分析已完成，点击上方提示可切换查看');
+    }
   } catch (err) {
     el.formError.textContent = `运行失败：${err.message}`;
     el.formError.hidden = false;
   } finally {
+    hideRunningPanel();
     el.submitBtn.disabled = false;
     el.submitBtn.textContent = '运行 6 节点 AI 核验工作流';
   }
@@ -790,39 +1252,6 @@ el.clearBtn.addEventListener('click', () => {
   el.simTimeout.value = 'none';
   el.formError.hidden = true;
 });
-
-/**
- * 收集当前表格编辑数据，严格保留既有行的 status / conflictNote / conflictTypes，不破坏未裁决冲突状态
- */
-function collectEditedTasks() {
-  const rows = Array.from(el.tasksTableBody.querySelectorAll('tr[data-task-id]'));
-  return rows.map((tr, idx) => {
-    let conflictTypes = [];
-    try {
-      conflictTypes = JSON.parse(tr.dataset.conflictTypes || '[]');
-    } catch {
-      conflictTypes = [];
-    }
-    const noDueCheck = tr.querySelector('.js-no-due-confirm');
-    const dueVal = tr.querySelector('.js-due').value.trim() || null;
-    const evSelect = tr.querySelector('.js-evidence-select');
-    const evVal = evSelect ? evSelect.value.trim() : tr.querySelector('.js-evidence').value.trim();
-
-    return {
-      id: tr.dataset.taskId || `task-${idx + 1}`,
-      priority: tr.querySelector('.js-priority').value || 'P1',
-      title: tr.querySelector('.js-title').value.trim(),
-      owner: tr.querySelector('.js-owner').value.trim() || null,
-      dueDate: dueVal,
-      evidence: evVal,
-      status: tr.dataset.status || 'needs_owner',
-      conflictNote: tr.dataset.conflictNote || null,
-      conflictTypes,
-      noDueDateConfirmed: Boolean(noDueCheck && noDueCheck.checked) && !dueVal,
-      isManualNew: tr.dataset.manualNew === '1'
-    };
-  });
-}
 
 el.addTaskRowBtn.addEventListener('click', () => {
   if (!currentRun) return;
@@ -843,13 +1272,26 @@ el.addTaskRowBtn.addEventListener('click', () => {
   });
   renderTaskRows(currentRows, currentRun.rawText);
   setDirty(true);
+  // 自动聚焦到新行的任务标题输入框
+  const allRows = el.tasksTableBody.querySelectorAll('tr[data-task-id]');
+  const lastRow = allRows[allRows.length - 1];
+  lastRow?.querySelector('.js-title')?.focus();
 });
 
-el.confirmBtn.addEventListener('click', async () => {
-  if (!currentRun) return;
-  el.confirmBtn.disabled = true;
+function setTasksCardLocked(locked) {
+  el.tasksCard.classList.toggle('is-saving', locked);
+  el.tasksCard.querySelectorAll('input, select, button').forEach((ctrl) => {
+    ctrl.disabled = locked;
+  });
+}
+
+async function performSaveConfirmation() {
+  if (!currentRun) return false;
+  const saveToken = asyncGuard.beginSave(currentRun.id);
+  setTasksCardLocked(true);
   el.confirmFeedback.hidden = true;
   el.confirmWarning.hidden = true;
+
   try {
     const tasks = collectEditedTasks();
     const res = await fetch(`/api/runs/${encodeURIComponent(currentRun.id)}/confirm`, {
@@ -861,9 +1303,36 @@ el.confirmBtn.addEventListener('click', async () => {
       })
     });
     const updated = await res.json();
-    if (!res.ok) {
-      throw new Error(updated.message || '确认保存失败');
+
+    // CR02: 过期或已切换/已新编辑的响应不得覆盖状态、不得清除脏状态，也不得放行“保存并继续”
+    if (!asyncGuard.canApplySaveResult(saveToken)) {
+      return false;
     }
+
+    if (!res.ok) {
+      el.confirmWarning.textContent = `保存失败：${updated.message || '请检查任务字段是否完整'}`;
+      el.confirmWarning.hidden = false;
+      if (typeof updated.rowIndex === 'number') {
+        const rows = el.tasksTableBody.querySelectorAll('tr[data-task-id]');
+        const badRow = rows[updated.rowIndex];
+        if (badRow) {
+          badRow.hidden = false;
+          badRow.classList.add('row-error-flash');
+          badRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          const fieldSel =
+            updated.field === 'title'
+              ? '.js-title'
+              : updated.field === 'owner'
+                ? '.js-owner'
+                : updated.field === 'dueDate'
+                  ? '.js-due'
+                  : '.js-title';
+          badRow.querySelector(fieldSel)?.focus();
+        }
+      }
+      return false;
+    }
+
     renderRunResult(updated);
     if (updated.status === 'completed' || updated.status === 'no_tasks') {
       el.confirmFeedback.textContent = '✅ 已保存人工确认结果并持久化至 data/runs.json！';
@@ -875,12 +1344,21 @@ el.confirmBtn.addEventListener('click', async () => {
       showToast('已保存编辑，仍有未裁决冲突或缺失负责人');
     }
     await loadHistory();
+    return true;
   } catch (err) {
-    el.formError.textContent = `确认失败：${err.message}`;
-    el.formError.hidden = false;
+    if (asyncGuard.canApplySaveResult(saveToken)) {
+      el.confirmWarning.textContent = `保存失败：${err.message}`;
+      el.confirmWarning.hidden = false;
+    }
+    return false;
   } finally {
-    el.confirmBtn.disabled = false;
+    setTasksCardLocked(false);
+    updateTriageBar({ reapplyFilter: false });
   }
+}
+
+el.confirmBtn.addEventListener('click', () => {
+  performSaveConfirmation();
 });
 
 el.historyFilter.addEventListener('change', loadHistory);
